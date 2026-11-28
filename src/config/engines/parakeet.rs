@@ -142,7 +142,9 @@ pub struct ParakeetConfig {
     /// so splitting is both more accurate and faster. Pieces that finish
     /// while the user is still speaking are decoded in the background, so
     /// the wait at stop is one piece at most however long the recording.
-    /// 0 decodes the whole recording at once. Default: 45.
+    /// A piece's GPU memory grows with its length: at 20 s a long take never
+    /// needs one large allocation, which fails when another process holds
+    /// the GPU's memory. 0 decodes the whole recording at once. Default: 20.
     #[serde(default = "default_final_pass_segment_secs")]
     pub final_pass_segment_secs: f32,
 
@@ -249,7 +251,7 @@ fn default_streaming_final_pass_max_secs() -> f32 {
 }
 
 fn default_final_pass_segment_secs() -> f32 {
-    45.0
+    20.0
 }
 
 fn default_streaming_max_pause_secs() -> f32 {

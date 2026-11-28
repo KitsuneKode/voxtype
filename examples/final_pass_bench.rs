@@ -7,8 +7,12 @@
 //!   --example final_pass_bench -- MODEL_DIR [VOCABULARY [CORRECTIONS]] -- FILE.wav...
 //! ```
 //!
-//! Each file is decoded three times per setting; `RUST_LOG=voxtype=debug`
-//! shows the split between the encoder and the rescoring.
+//! Each file is decoded four times per setting, a little shorter each time
+//! (every real take is a new length); `RUST_LOG=voxtype=debug` shows the
+//! split between the encoder and the rescoring. A whole-take failure is
+//! retried in 10 s pieces, as the daemon does. `BENCH_SEGMENT=<secs>` sets
+//! `final_pass_segment_secs` (default 20); `BENCH_RELOAD=1` reloads the model
+//! before that retry.
 
 use std::time::Instant;
 use voxtype::config::ParakeetConfig;
@@ -38,7 +42,10 @@ fn main() {
     let base = ParakeetConfig {
         model,
         streaming: true,
-        final_pass_segment_secs: 45.0,
+        final_pass_segment_secs: std::env::var("BENCH_SEGMENT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20.0),
         ..ParakeetConfig::default()
     };
     let mut settings = vec![("plain", base.clone())];
@@ -54,7 +61,7 @@ fn main() {
     }
     for (name, config) in settings {
         let t = Instant::now();
-        let transcriber = ParakeetStreamingTranscriber::new(&config).expect("load");
+        let mut transcriber = ParakeetStreamingTranscriber::new(&config).expect("load");
         eprintln!("{name}: loaded in {}ms", t.elapsed().as_millis());
         for file in files {
             let audio = read_wav(file);
@@ -68,6 +75,11 @@ fn main() {
                     Err(e) => {
                         // The daemon's retry: short pieces, cut at pauses.
                         let failed = t.elapsed().as_millis();
+                        if std::env::var_os("BENCH_RELOAD").is_some() {
+                            drop(transcriber);
+                            transcriber =
+                                ParakeetStreamingTranscriber::new(&config).expect("reload");
+                        }
                         let retry = voxtype::transcribe::segment::transcribe_in_pieces(
                             &transcriber,
                             audio,

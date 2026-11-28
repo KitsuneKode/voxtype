@@ -137,6 +137,28 @@ mod tests {
         vec![0.0; (secs * 16000.0) as usize]
     }
 
+    /// With the default piece length a 36 s take, like the one that failed
+    /// with another process holding the GPU's memory, is never decoded in
+    /// one run: no piece is longer than 20 s, and a 7 s take stays whole.
+    #[test]
+    fn the_default_final_pass_never_decodes_a_long_take_at_once() {
+        let max = crate::config::ParakeetConfig::default().final_pass_segment_secs;
+        assert_eq!(max, 20.0);
+        let mut take = Vec::new();
+        for _ in 0..6 {
+            take.extend(tone(5.5));
+            take.extend(silence(0.5));
+        }
+        let pieces = plan_segments(&take, 16000, max);
+        assert!(pieces.len() >= 2, "{pieces:?}");
+        assert!(
+            pieces.iter().all(|(s, e)| e - s <= 20 * 16000),
+            "{pieces:?}"
+        );
+        let short = tone(7.0);
+        assert_eq!(plan_segments(&short, 16000, max), vec![(0, short.len())]);
+    }
+
     #[test]
     fn short_audio_is_one_segment() {
         let a = tone(10.0);
