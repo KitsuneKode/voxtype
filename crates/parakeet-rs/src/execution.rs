@@ -108,6 +108,18 @@ impl ModelConfig {
 
     /// Set cache directory for compiled CoreML models.
     /// Avoids ~5s recompilation on each session load.
+    /// Whether sessions built from this config allocate on a GPU memory
+    /// arena (see [`Self::apply_to_session_builder`]).
+    fn gpu_arena(&self) -> bool {
+        match self.execution_provider {
+            #[cfg(feature = "cuda")]
+            ExecutionProvider::Cuda => true,
+            #[cfg(feature = "tensorrt")]
+            ExecutionProvider::TensorRT => true,
+            _ => false,
+        }
+    }
+
     pub fn with_coreml_cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.coreml_cache_dir = Some(path.into());
         self
@@ -134,6 +146,17 @@ impl ModelConfig {
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(self.intra_threads)?
             .with_inter_threads(self.inter_threads)?;
+
+        // ONNX Runtime plans each new input shape's memory as one block and
+        // keeps the plan. Every recording is a new length, so on a GPU the
+        // arena fills with blocks no later run can reuse: after one run that
+        // fails for want of device memory, every run fails, even a short
+        // one, until the process restarts (36 s and 60 s takes under a
+        // 1.4 GB arena; with the plans off they decode every time, and no
+        // slower when memory is free).
+        if self.gpu_arena() {
+            builder = builder.with_memory_pattern(false)?;
+        }
 
         builder = match self.execution_provider {
             ExecutionProvider::Cpu => builder,
