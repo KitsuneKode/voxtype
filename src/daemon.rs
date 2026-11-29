@@ -905,6 +905,11 @@ fn remove_last_take(runtime: &Path) {
     }
 }
 
+/// When a profile's `terms_file` was last written; `None` while it is missing.
+fn terms_file_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn post_process_marked_private(since: std::time::SystemTime) -> bool {
     std::fs::metadata(Config::runtime_dir().join("pp_private"))
         .and_then(|m| m.modified())
@@ -1634,8 +1639,11 @@ pub struct Daemon {
     /// that is not known to be English, so English-only cleanup is skipped
     /// for it. See `override_text_is_english`.
     session_text_is_english: bool,
-    /// Vocabulary matchers prepared once at startup, keyed by profile name.
+    /// Vocabulary matchers keyed by profile name, prepared at startup and
+    /// again at the start of a take when the profile's `terms_file` changed.
     profile_vocabularies: HashMap<String, Vocabulary>,
+    /// Modification time of each profile's `terms_file` as last loaded.
+    profile_vocabulary_stamps: HashMap<String, Option<std::time::SystemTime>>,
     /// The `--profile` of the current recording, kept from its override
     /// file for every stage of the dictation. See `recording_profile`.
     recording_profile: Option<String>,
@@ -1957,6 +1965,14 @@ impl Daemon {
                 },
             )
             .collect();
+        let profile_vocabulary_stamps = config
+            .profiles
+            .iter()
+            .filter_map(|(name, profile)| {
+                let path = profile.vocabulary.terms_file.as_ref()?;
+                Some((name.clone(), terms_file_stamp(path)))
+            })
+            .collect();
         if config.text.spoken_punctuation {
             tracing::info!("Spoken punctuation enabled");
         }
@@ -2056,6 +2072,7 @@ impl Daemon {
             text_processor,
             session_text_is_english: true,
             profile_vocabularies,
+            profile_vocabulary_stamps,
             recording_profile: None,
             post_processor,
             last_dictation: None,
@@ -4823,11 +4840,50 @@ impl Daemon {
     }
 
     fn active_profile_vocabulary_terms(&mut self) -> Vec<String> {
+        if let Some(name) = self.recording_profile() {
+            self.refresh_profile_vocabulary(&name);
+        }
         self.recording_profile()
             .as_ref()
             .and_then(|name| self.profile_vocabularies.get(name))
             .map(|vocabulary| vocabulary.terms().map(str::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// Read a profile's `terms_file` again when it changed since it was last
+    /// loaded, so a helper can rewrite it before each take (the names of the
+    /// windows and apps open now) without restarting the daemon.
+    fn refresh_profile_vocabulary(&mut self, name: &str) {
+        let Some(vocabulary) = self
+            .config
+            .get_profile(name)
+            .map(|profile| profile.vocabulary.clone())
+        else {
+            return;
+        };
+        let Some(path) = vocabulary.terms_file.as_ref() else {
+            return;
+        };
+        let stamp = terms_file_stamp(path);
+        if self.profile_vocabulary_stamps.get(name) == Some(&stamp) {
+            return;
+        }
+        self.profile_vocabulary_stamps
+            .insert(name.to_string(), stamp);
+        match Vocabulary::load(&vocabulary) {
+            Ok(loaded) => {
+                tracing::info!(
+                    profile = %name,
+                    terms = loaded.terms().count(),
+                    "Profile vocabulary reloaded"
+                );
+                self.profile_vocabularies.insert(name.to_string(), loaded);
+            }
+            Err(error) => {
+                tracing::warn!(profile = %name, %error, "Profile vocabulary disabled");
+                self.profile_vocabularies.remove(name);
+            }
+        }
     }
 
     /// Get the model ready while the user speaks: start an on-demand load,
@@ -10368,6 +10424,61 @@ while True:
                 fs::read_to_string(&target).unwrap(),
                 "CALENDAR:PipeWire works\n"
             );
+        }
+
+        #[tokio::test]
+        async fn profile_terms_file_is_read_again_when_it_changes() {
+            if !in_scratch_runtime("profile_terms_file_is_read_again_when_it_changes") {
+                return;
+            }
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("dictation.txt");
+            let terms = dir.path().join("do-terms.json");
+            fs::write(&terms, r#"["next window", "Zen"]"#).unwrap();
+            let mut config = config(&target);
+            config.profiles.insert(
+                "do".to_string(),
+                Profile {
+                    vocabulary: VocabularyConfig {
+                        terms: vec!["send".to_string()],
+                        terms_file: Some(terms.clone()),
+                    },
+                    ..Profile::default()
+                },
+            );
+            let mut daemon = Daemon::new(config, None);
+
+            cli_names_profile("do");
+            daemon.prepare_for_recording(None);
+            assert_eq!(
+                prepare_transcriber(&mut daemon),
+                vec!["send", "next window", "Zen"]
+            );
+
+            fs::write(&terms, r#"["Obsidian", "workspace"]"#).unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(5);
+            fs::File::options()
+                .write(true)
+                .open(&terms)
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
+            cli_names_profile("do");
+            daemon.prepare_for_recording(None);
+            assert_eq!(
+                prepare_transcriber(&mut daemon),
+                vec!["send", "Obsidian", "workspace"]
+            );
+
+            fs::remove_file(&terms).unwrap();
+            cli_names_profile("do");
+            daemon.prepare_for_recording(None);
+            assert!(prepare_transcriber(&mut daemon).is_empty());
+
+            fs::write(&terms, r#"["Telegram"]"#).unwrap();
+            cli_names_profile("do");
+            daemon.prepare_for_recording(None);
+            assert_eq!(prepare_transcriber(&mut daemon), vec!["send", "Telegram"]);
         }
 
         #[tokio::test]
