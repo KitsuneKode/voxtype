@@ -60,6 +60,9 @@ fn keep_in(
 
 /// Body of the "Transcription Failed" notification: the retry command for a
 /// saved recording, or that there is nothing to retry when keeping is off.
+/// What a failed private take says: nothing of it was kept to retry.
+pub const PRIVATE_NOTICE: &str = "The recording was private, so it was not kept.";
+
 pub fn notice_body(saved: Option<&Path>) -> String {
     match saved {
         Some(path) => format!(

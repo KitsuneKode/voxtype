@@ -573,6 +573,21 @@ async fn stream_post_process(
 /// What a cancel says when the take was kept for `voxtype record recover`.
 const KEPT_BODY: &str = "Kept for 10 minutes: voxtype record recover brings it back";
 
+/// Whether a take's audio may be kept anywhere outside the take itself (the
+/// cancelled-take store for `voxtype record recover`, `[audio]
+/// keep_failed_recordings`): not when the take is private, while a sensitive
+/// field is focused, or when Shuush could not tell its field (the take's
+/// `privacy` still pending or unknown).
+fn take_audio_may_be_kept(
+    take: Option<&TakeIdentity>,
+    preview_suppressed: bool,
+    runtime: &Path,
+) -> bool {
+    !preview_suppressed
+        && !runtime.join("sensitive_field").exists()
+        && take.is_none_or(|t| !t.private() && t.field_known())
+}
+
 /// Keep a cancelled take worth bringing back (off the async runtime), and
 /// have it removed once it is too old.
 async fn keep_cancelled_take(samples: Vec<f32>) -> bool {
@@ -2285,6 +2300,17 @@ impl Daemon {
 
     /// The take is private: Shuush marked its own take directory, or the
     /// focused field turned out to be a password or sensitive one.
+    /// See [`take_audio_may_be_kept`].
+    fn take_audio_may_be_kept(&self) -> bool {
+        take_audio_may_be_kept(
+            self.take.as_ref(),
+            self.streaming_preview
+                .as_ref()
+                .is_some_and(TakePreview::suppressed),
+            &Config::runtime_dir(),
+        )
+    }
+
     fn take_is_private(&self) -> bool {
         self.take.as_ref().is_some_and(TakeIdentity::private)
             || self
@@ -4400,7 +4426,11 @@ impl Daemon {
             if let Some(mut capture) = audio_capture.take() {
                 if let Ok(mut samples) = capture.stop().await {
                     samples.drain(..self.pre_roll_samples.min(samples.len()));
-                    kept = keep_cancelled_take(samples).await;
+                    if self.take_audio_may_be_kept() {
+                        kept = keep_cancelled_take(samples).await;
+                    } else {
+                        tracing::info!("Cancelled take not kept: its field is private or unknown");
+                    }
                 }
             }
             self.restore_recording_media();
@@ -4555,9 +4585,11 @@ impl Daemon {
         let mut kept = false;
         if let Some(mut capture) = audio_capture.take() {
             if let Ok(mut samples) = capture.stop().await {
-                if cancelled {
+                if cancelled && self.take_audio_may_be_kept() {
                     samples.drain(..self.pre_roll_samples.min(samples.len()));
                     kept = keep_cancelled_take(samples).await;
+                } else if cancelled {
+                    tracing::info!("Cancelled take not kept: its field is private or unknown");
                 }
             }
         }
@@ -4993,7 +5025,8 @@ impl Daemon {
         if audio.is_empty() {
             return;
         }
-        let keep = self.config.audio.keep_failed_recordings;
+        let private = !self.take_audio_may_be_kept();
+        let keep = self.config.audio.keep_failed_recordings && !private;
         let saved =
             tokio::task::spawn_blocking(move || crate::failed_recording::keep(keep, &audio))
                 .await
@@ -5012,14 +5045,23 @@ impl Daemon {
                         );
                         Lifetime::UntilClosed
                     }
+                    None if private => {
+                        tracing::info!("Recording not kept: its field is private or unknown");
+                        Lifetime::Millis(10000)
+                    }
                     None => {
                         tracing::info!("Recording not kept: [audio] keep_failed_recordings is off");
                         Lifetime::Millis(10000)
                     }
                 };
+                let body = if private {
+                    crate::failed_recording::PRIVATE_NOTICE.to_string()
+                } else {
+                    crate::failed_recording::notice_body(saved.as_deref())
+                };
                 send_notification_with_lifetime(
                     "Transcription Failed",
-                    &crate::failed_recording::notice_body(saved.as_deref()),
+                    &body,
                     self.config.output.notification.show_engine_icon,
                     self.config.engine,
                     "critical",
@@ -6927,7 +6969,11 @@ impl Daemon {
                 // Task is finished, await will complete immediately
                 match task.await {
                     Ok(Ok(text)) => {
-                        tracing::debug!("Chunk {} completed: {:?}", chunk_index, text);
+                        tracing::debug!(
+                            "Chunk {} completed: {:?}",
+                            chunk_index,
+                            crate::logging::content(&text)
+                        );
                         completed.push(ChunkResult { text, chunk_index });
                     }
                     Ok(Err(e)) => {
@@ -6970,7 +7016,11 @@ impl Daemon {
         for (chunk_index, task) in self.eager_chunk_tasks.drain(..) {
             match task.await {
                 Ok(Ok(text)) => {
-                    tracing::debug!("Chunk {} completed (waited): {:?}", chunk_index, text);
+                    tracing::debug!(
+                        "Chunk {} completed (waited): {:?}",
+                        chunk_index,
+                        crate::logging::content(&text)
+                    );
                     results.push(ChunkResult { text, chunk_index });
                 }
                 Ok(Err(e)) => {
@@ -7090,7 +7140,7 @@ impl Daemon {
         if let Some(task) = tail_task {
             match task.await {
                 Ok(Ok(text)) => {
-                    tracing::debug!("Tail transcription: {:?}", text);
+                    tracing::debug!("Tail transcription: {:?}", crate::logging::content(&text));
                     chunk_results.push(ChunkResult {
                         text,
                         chunk_index: chunks_sent,
@@ -7128,7 +7178,10 @@ impl Daemon {
             combined.chars().count(),
             chunk_count
         );
-        tracing::debug!("Combined eager transcription: {:?}", combined);
+        tracing::debug!(
+            "Combined eager transcription: {:?}",
+            crate::logging::content(&combined)
+        );
 
         if combined.is_empty() {
             None
@@ -7437,7 +7490,7 @@ impl Daemon {
                         text.chars().count(),
                         self.recording_engine
                     );
-                    tracing::debug!("Transcribed: {:?}", text);
+                    tracing::debug!("Transcribed: {:?}", crate::logging::content(&text));
                     self.record_model_upgrade_success();
 
                     // Resolve the profile before cleanup because vocabulary is
@@ -7466,7 +7519,10 @@ impl Daemon {
                         self.session_text_is_english,
                     );
                     if processed_text != text {
-                        tracing::debug!("After text processing: {:?}", processed_text);
+                        tracing::debug!(
+                            "After text processing: {:?}",
+                            crate::logging::content(&processed_text)
+                        );
                     }
 
                     // Smart auto-submit: detect "submit" trigger word at end
@@ -7481,7 +7537,7 @@ impl Daemon {
                     if smart_submit {
                         tracing::debug!(
                             "Smart auto-submit triggered, stripped text: {:?}",
-                            processed_text
+                            crate::logging::content(&processed_text)
                         );
                     }
 
@@ -7832,8 +7888,8 @@ impl Daemon {
                             );
                             tracing::debug!(
                                 "Post-processing input: {:?}, context: {:?}",
-                                processed_text,
-                                recent_context
+                                crate::logging::content(&processed_text),
+                                crate::logging::content_opt(recent_context.as_deref())
                             );
                             let run = processor
                                 .process_with_context(&processed_text, recent_context.as_deref());
@@ -7843,7 +7899,10 @@ impl Daemon {
                                         "Post-processed: changed: {}",
                                         result != processed_text
                                     );
-                                    tracing::debug!("Post-processed result: {:?}", result);
+                                    tracing::debug!(
+                                        "Post-processed result: {:?}",
+                                        crate::logging::content(&result)
+                                    );
                                     result
                                 }
                                 PostProcessWait::Skipped => {
@@ -7888,7 +7947,7 @@ impl Daemon {
                     if smart_submit {
                         tracing::debug!(
                             "Smart auto-submit: final text after post-processing: {:?}",
-                            final_text
+                            crate::logging::content(&final_text)
                         );
                     }
 
@@ -10111,6 +10170,52 @@ while True:
     use crate::transcribe::StreamingTranscriber;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A Shuush take in `runtime`, its field's verdict `privacy` (None: no file).
+    fn shuush_take(runtime: &Path, id: &str, privacy: Option<&str>) -> TakeIdentity {
+        let dir = runtime.join("takes").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(runtime.join("take_id"), id).unwrap();
+        fs::write(dir.join("target_window"), r#"{"address":"0x1","pid":1}"#).unwrap();
+        if let Some(v) = privacy {
+            fs::write(dir.join("privacy"), v).unwrap();
+        }
+        TakeIdentity::capture(runtime).unwrap()
+    }
+
+    /// B4 (audit 2026-11-29): a cancelled or failed take's audio is kept for
+    /// recover or retry only when its field is known not to be private.
+    #[test]
+    fn a_take_over_a_private_or_unknown_field_keeps_no_audio() {
+        let rt = TempDir::new().unwrap();
+        let rt = rt.path();
+        let known = shuush_take(rt, "1", Some("known:atspi"));
+        assert!(take_audio_may_be_kept(Some(&known), false, rt));
+        assert!(
+            take_audio_may_be_kept(None, false, rt),
+            "voxtype's own hotkey, no Shuush"
+        );
+        let legacy = shuush_take(rt, "2", None);
+        assert!(take_audio_may_be_kept(Some(&legacy), false, rt));
+
+        for (i, verdict) in ["pending", "unknown:no focused field", "private"]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("3{i}");
+            let take = shuush_take(rt, &id, Some(verdict));
+            assert!(!take_audio_may_be_kept(Some(&take), false, rt), "{verdict}");
+        }
+        // Marked private after the start (the field turned out to be a password).
+        let later = shuush_take(rt, "4", Some("known:atspi"));
+        fs::write(later.dir.join("pp_private"), "").unwrap();
+        assert!(!take_audio_may_be_kept(Some(&later), false, rt));
+        // The preview saw a sensitive field; or one is focused now.
+        assert!(!take_audio_may_be_kept(Some(&known), true, rt));
+        fs::write(rt.join("sensitive_field"), "1").unwrap();
+        assert!(!take_audio_may_be_kept(Some(&known), false, rt));
+        assert!(!take_audio_may_be_kept(None, false, rt));
+    }
 
     /// Fallback output that records what it was handed.
     struct RecordingOutput {

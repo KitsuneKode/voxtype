@@ -59,6 +59,15 @@ impl TakeIdentity {
     pub fn private(&self) -> bool {
         self.private_at_start || self.dir.join("pp_private").exists()
     }
+    /// Whether Shuush knows the take's field is not private: its `privacy`
+    /// file says `known…`. Still `pending`, `unknown…` or `private` is not
+    /// known; no file at all (a Shuush from before the verdict) counts as known.
+    pub fn field_known(&self) -> bool {
+        match fs::read_to_string(self.dir.join("privacy")) {
+            Ok(v) => v.trim_start().starts_with("known"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
     pub fn disposition(&self) -> Option<OutcomeKind> {
         match fs::read_to_string(self.dir.join("disposition"))
             .ok()?
