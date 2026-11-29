@@ -587,6 +587,32 @@ fn file_mode_lacks_path(config: &OutputConfig) -> bool {
 }
 
 /// Run a shell command (for pre/post hooks)
+/// Run `cmd` with `input` on its stdin, stdout dropped and stderr kept: how
+/// dictated words reach a typing tool, never through its arguments (argv is
+/// readable by every local user in /proc while the tool runs).
+pub(crate) async fn run_with_stdin(
+    cmd: &mut Command,
+    input: &str,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut wrote = Ok(());
+    if let Some(mut stdin) = child.stdin.take() {
+        wrote = stdin.write_all(input.as_bytes()).await;
+        drop(stdin);
+    }
+    let output = child.wait_with_output().await?;
+    // A tool that stopped reading and still says it succeeded did not type it all.
+    match wrote {
+        Err(e) if output.status.success() => Err(e),
+        _ => Ok(output),
+    }
+}
+
 pub async fn run_hook(command: &str, hook_name: &str) -> Result<(), String> {
     tracing::debug!("Running {} hook: {}", hook_name, command);
 
@@ -805,6 +831,25 @@ pub async fn output_with_fallback_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dictated words reach a typing tool on stdin; its arguments never hold them.
+    #[tokio::test]
+    async fn typed_words_go_on_stdin_never_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"printf '%s\n' "$*" > "$0"; cat >> "$0""#)
+            .arg(&seen)
+            .arg("-");
+        let words = "my password is hunter two\nsecond line";
+        let out = run_with_stdin(&mut cmd, words).await.unwrap();
+        assert!(out.status.success());
+        let got = std::fs::read_to_string(&seen).unwrap();
+        let (argv, stdin) = got.split_once('\n').unwrap();
+        assert_eq!(argv, "-");
+        assert_eq!(stdin, words);
+    }
 
     /// #938: hyprland can't type text, so type mode drops it, and an order
     /// that named only hyprland types with the default chain.

@@ -327,7 +327,7 @@ impl ParakeetStreamingTranscriber {
                 for r in &replacements {
                     tracing::info!(
                         "Parakeet vocabulary: {:?} -> {:?} ({:+.1} nats)",
-                        r.heard,
+                        crate::logging::content(&r.heard),
                         r.term,
                         r.margin
                     );

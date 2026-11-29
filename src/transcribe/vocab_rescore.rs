@@ -432,7 +432,11 @@ pub fn rescore(
             let scores = match scorer.score(span.start, first_frame..end_frame, &candidates) {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!("Parakeet vocabulary: scoring {:?} failed: {}", heard, e);
+                    tracing::warn!(
+                        "Parakeet vocabulary: scoring {:?} failed: {}",
+                        crate::logging::content(&heard),
+                        e
+                    );
                     continue;
                 }
             };
@@ -458,7 +462,7 @@ pub fn rescore(
             if let Some((term, margin, score)) = best {
                 tracing::debug!(
                     "Parakeet vocabulary: {:?} ({:.2}) vs {:?} ({:.2}): margin {:.2}",
-                    heard,
+                    crate::logging::content(&heard),
                     heard_score,
                     term.text,
                     score,

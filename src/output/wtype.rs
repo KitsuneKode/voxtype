@@ -78,29 +78,22 @@ impl WtypeOutput {
         // Sleeping before starting wtype left that race in place.
         super::take::check_target().await?;
         let args = self.type_args();
+        // The words go to wtype on stdin (`-`), never on its command line,
+        // which every local user can read in /proc while it types.
+        tracing::debug!(
+            "Running: wtype {} - ({:?} on stdin)",
+            args.join(" "),
+            crate::logging::content(text)
+        );
         let mut cmd = Command::new("wtype");
-        cmd.args(&args);
-        let mut debug_args = vec!["wtype".to_string()];
-        debug_args.extend(args);
-
-        debug_args.push("--".to_string());
-        debug_args.push(format!("\"{}\"", text.chars().take(20).collect::<String>()));
-        tracing::debug!("Running: {}", debug_args.join(" "));
-
-        let output = cmd
-            .arg("--")
-            .arg(text)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    OutputError::WtypeNotFound
-                } else {
-                    OutputError::InjectionFailed(e.to_string())
-                }
-            })?;
+        cmd.args(&args).arg("-");
+        let output = super::run_with_stdin(&mut cmd, text).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                OutputError::WtypeNotFound
+            } else {
+                OutputError::InjectionFailed(e.to_string())
+            }
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

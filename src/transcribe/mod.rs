@@ -130,8 +130,8 @@ pub struct TimedSegment {
 /// given, so a line carrying the words would hold everything a user dictates
 /// whatever they set for history, failed recordings and undelivered text.
 /// Every engine reports its result through here so none of them can log the
-/// words at the default level. `-v` or `RUST_LOG=voxtype=debug` brings the
-/// text back for a recognition report.
+/// words at the default level, and at debug only with `VOXTYPE_LOG_CONTENT=1`
+/// (see [`crate::logging::content`]) for a recognition report.
 pub(crate) fn log_transcription(what: &str, started: std::time::Instant, text: &str) {
     tracing::info!(
         "{} completed in {:.2}s ({} chars)",
@@ -139,7 +139,7 @@ pub(crate) fn log_transcription(what: &str, started: std::time::Instant, text: &
         started.elapsed().as_secs_f32(),
         text.chars().count()
     );
-    tracing::debug!("{} text: {:?}", what, text);
+    tracing::debug!("{} text: {:?}", what, crate::logging::content(text));
 }
 
 /// Trait for speech-to-text implementations
@@ -599,7 +599,8 @@ mod tests {
     use super::*;
 
     /// Every engine reports its result through `log_transcription`: the
-    /// timing and the length at info, the words only at debug.
+    /// timing and the length at info and debug, the words only with
+    /// `VOXTYPE_LOG_CONTENT=1`.
     #[test]
     fn a_finished_transcription_is_logged_without_its_text_at_info() {
         use crate::test_support::{own_process, LogCapture};
@@ -624,9 +625,17 @@ mod tests {
             assert!(!logged.contains(word), "{logged}");
         }
 
+        // Debug alone keeps the length; VOXTYPE_LOG_CONTENT=1 brings the words.
         let capture = LogCapture::at(tracing::Level::DEBUG);
         log_transcription("Whisper transcription", std::time::Instant::now(), text);
-        assert!(capture.text().contains(text), "{}", capture.text());
+        let logged = capture.text();
+        drop(capture);
+        if crate::logging::content_enabled() {
+            assert!(logged.contains(text), "{logged}");
+        } else {
+            assert!(logged.contains("text: <29 chars>"), "{logged}");
+            assert!(!logged.contains("quarry"), "{logged}");
+        }
     }
 
     #[test]

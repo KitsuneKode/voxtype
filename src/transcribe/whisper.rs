@@ -438,7 +438,7 @@ impl Transcriber for WhisperTranscriber {
         } else if duration_secs >= 1.0 && is_degenerate_transcript(&result) {
             tracing::warn!(
                 "Whisper returned degenerate transcript {:?} for {:.2}s audio; retrying with beam search",
-                result,
+                crate::logging::content(&result),
                 duration_secs
             );
             let retry_result =

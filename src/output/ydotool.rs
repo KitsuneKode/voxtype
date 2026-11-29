@@ -153,32 +153,29 @@ impl TextOutput for YdotoolOutput {
             cmd.arg("--key-hold").arg(delay.to_string());
         }
 
-        // The -- ensures text starting with - isn't treated as an option
-        cmd.arg("--").arg(text);
+        // The words go on stdin (`--file -`), never on the command line,
+        // which every local user can read in /proc while it types. Read from
+        // a file, ydotool types backslashes as they are.
+        cmd.arg("--file").arg("-");
 
         tracing::debug!(
-            "Running: ydotool type --key-delay {} {} -- \"{}\"",
+            "Running: ydotool type --key-delay {} {} --file - ({:?} on stdin)",
             self.type_delay_ms,
             if self.supports_key_hold {
                 format!("--key-hold {}", self.type_delay_ms)
             } else {
                 String::new()
             },
-            text.chars().take(20).collect::<String>()
+            crate::logging::content(text)
         );
 
-        let output = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    OutputError::YdotoolNotFound
-                } else {
-                    OutputError::InjectionFailed(e.to_string())
-                }
-            })?;
+        let output = super::run_with_stdin(&mut cmd, text).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                OutputError::YdotoolNotFound
+            } else {
+                OutputError::InjectionFailed(e.to_string())
+            }
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
