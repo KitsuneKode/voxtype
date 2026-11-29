@@ -75,8 +75,9 @@ fn key_of(text: &str) -> String {
         .collect()
 }
 
-/// Build the term list from vocabulary lines (one term per line, `#`
-/// comments), corrections rows (`heard<TAB>meant<TAB>...`) and extra terms.
+/// Build the term list from extra terms (the recording profile's, first: a
+/// profile names what this take is about), vocabulary lines (one term per
+/// line, `#` comments) and corrections rows (`heard<TAB>meant<TAB>...`).
 pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec<Term> {
     let mut terms: Vec<Term> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
@@ -109,6 +110,9 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
             .map(str::to_string)
             .collect::<Vec<_>>()
     };
+    for term in extra {
+        add(term, None);
+    }
     for line in lines(vocabulary) {
         add(&line, None);
     }
@@ -117,9 +121,6 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
         if let (Some(heard), Some(meant)) = (cols.next(), cols.next()) {
             add(meant, Some(heard));
         }
-    }
-    for term in extra {
-        add(term, None);
     }
     if skipped > 0 {
         tracing::warn!(
@@ -708,7 +709,17 @@ mod tests {
             &["PR".into(), "Groq".into()],
         );
         let names: Vec<&str> = terms.iter().map(|t| t.text.as_str()).collect();
-        assert_eq!(names, ["GitHub", "PR", "Groq"]);
+        assert_eq!(names, ["PR", "Groq", "GitHub"]);
+        assert_eq!(terms[2].aliases, vec!["gh".to_string()]);
+    }
+
+    #[test]
+    fn profile_terms_come_first_and_survive_the_cap() {
+        let vocab: String = (0..MAX_TERMS).map(|i| format!("Term{i}\n")).collect();
+        let terms = parse_terms(&vocab, "", &["next window".into(), "Zen".into()]);
+        assert_eq!(terms.len(), MAX_TERMS);
+        assert_eq!(terms[0].text, "next window");
+        assert_eq!(terms[1].text, "Zen");
     }
 
     #[test]
