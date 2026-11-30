@@ -404,7 +404,10 @@ mod linux {
             }
         };
         if notify_send_error == TIMED_OUT {
-            state.report_undeliverable(&notify_send_error, "not tried: the server did not answer notify-send");
+            state.report_undeliverable(
+                &notify_send_error,
+                "not tried: the server did not answer notify-send",
+            );
             return None;
         }
 

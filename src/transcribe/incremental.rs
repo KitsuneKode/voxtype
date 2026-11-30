@@ -88,7 +88,9 @@ impl IncrementalFinalPass {
                     break;
                 }
                 let tail: Vec<f32> = match recorded.lock() {
-                    Ok(r) if r.len() >= progress.committed + trigger => r[progress.committed..].to_vec(),
+                    Ok(r) if r.len() >= progress.committed + trigger => {
+                        r[progress.committed..].to_vec()
+                    }
                     _ => continue,
                 };
                 let (_, end) = plan_segments(&tail, sample_rate, segment_secs)[0];
@@ -136,13 +138,18 @@ impl IncrementalFinalPass {
     /// Finish the final pass for the whole recording `captured`: stop the
     /// worker (letting a piece it is decoding finish, since that is work the
     /// stop would otherwise redo), then decode what it had not reached.
-    pub async fn finish(self, captured: Arc<Vec<f32>>) -> Result<String, crate::error::TranscribeError> {
+    pub async fn finish(
+        self,
+        captured: Arc<Vec<f32>>,
+    ) -> Result<String, crate::error::TranscribeError> {
         let _ = self.stop.send(true);
         let mut progress = self.worker.await.unwrap_or_default();
         if progress.committed > captured.len() {
             // Should not happen (the copy is a prefix of the recording), but
             // never stitch text onto audio that does not line up.
-            tracing::warn!("Final pass: background pieces do not match the recording; decoding it whole");
+            tracing::warn!(
+                "Final pass: background pieces do not match the recording; decoding it whole"
+            );
             progress = Progress::default();
         }
         let pieces = progress.parts.len();

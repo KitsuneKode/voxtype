@@ -195,14 +195,22 @@ fn main() -> ExitCode {
 
 /// Whether the process named in `pid_file` is alive and is a Quickshell.
 fn external_host_alive(pid_file: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(pid_file) else { return false };
-    let Ok(pid) = text.trim().parse::<i32>() else { return false };
+    let Ok(text) = fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let Ok(pid) = text.trim().parse::<i32>() else {
+        return false;
+    };
     if pid <= 1 || unsafe { libc::kill(pid, 0) } != 0 {
         return false;
     }
     // Guard against a reused pid: it must still be a Quickshell process.
     fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|c| String::from_utf8_lossy(&c).split('\0').any(|a| a.ends_with("/qs") || a == "qs" || a.ends_with("quickshell")))
+        .map(|c| {
+            String::from_utf8_lossy(&c)
+                .split('\0')
+                .any(|a| a.ends_with("/qs") || a == "qs" || a.ends_with("quickshell"))
+        })
         .unwrap_or(false)
 }
 

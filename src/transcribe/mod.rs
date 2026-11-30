@@ -18,17 +18,17 @@ pub mod cli;
 pub mod lines;
 mod metadata;
 pub use metadata::RuntimeMetadata;
+pub mod incremental;
 #[cfg(feature = "parakeet")]
 pub mod parakeet_streaming;
-#[cfg(feature = "parakeet")]
-pub mod vocab_rescore;
-pub mod incremental;
-pub mod segment;
 pub mod remote;
+pub mod segment;
 pub mod sliding_window;
 pub mod soniox;
 pub mod streaming;
 pub mod subprocess;
+#[cfg(feature = "parakeet")]
+pub mod vocab_rescore;
 pub mod whisper;
 /// Long-audio windowing shared by the engines with a bounded input length.
 /// Deliberately not feature-gated: see the module docs.

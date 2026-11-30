@@ -18,7 +18,9 @@
 //!   CHUNK LEFT RIGHT FILE.wav...
 //! ```
 
-use parakeet_rs::{ExecutionConfig, ParakeetUnified, ParakeetUnifiedHandle, UnifiedStreamingConfig};
+use parakeet_rs::{
+    ExecutionConfig, ParakeetUnified, ParakeetUnifiedHandle, UnifiedStreamingConfig,
+};
 use std::time::Instant;
 
 fn read_wav(path: &str) -> Vec<f32> {
@@ -65,7 +67,11 @@ fn main() {
     let exec = ExecutionConfig::new().with_intra_threads(threads);
     let t = Instant::now();
     let handle = ParakeetUnifiedHandle::load(&a[2], Some(exec)).expect("load");
-    eprintln!("loaded {} in {}ms (threads={threads})", a[2], t.elapsed().as_millis());
+    eprintln!(
+        "loaded {} in {}ms (threads={threads})",
+        a[2],
+        t.elapsed().as_millis()
+    );
 
     for file in &a[7..] {
         let audio = read_wav(file);
@@ -84,11 +90,16 @@ fn main() {
             }
             "offseg" => {
                 // Final pass split at pauses (voxtype's segment planner).
-                let max_secs: f32 = std::env::var("SEG_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(30.0);
+                let max_secs: f32 = std::env::var("SEG_MAX")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30.0);
                 let t = Instant::now();
                 let mut parts = Vec::new();
                 for (s, e) in voxtype::transcribe::segment::plan_segments(&audio, 16000, max_secs) {
-                    let piece = m.transcribe_audio(audio[s..e].to_vec(), 16000, 1).expect("seg");
+                    let piece = m
+                        .transcribe_audio(audio[s..e].to_vec(), 16000, 1)
+                        .expect("seg");
                     let piece = piece.trim().to_string();
                     if !piece.is_empty() {
                         parts.push(piece);

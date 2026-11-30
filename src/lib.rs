@@ -69,10 +69,10 @@
 //! ```
 
 pub mod audio;
+pub mod cancelled_take;
 pub mod cli;
 pub mod config;
 pub mod config_set;
-pub mod cancelled_take;
 pub mod cpu;
 pub mod daemon;
 pub mod daemon_status;

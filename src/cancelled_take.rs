@@ -26,7 +26,11 @@ const VOICED_RMS: f32 = 0.012;
 /// Where the take is kept, or `None` without a per-user runtime directory.
 pub fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(base).join("voxtype").join("cancelled_take.wav"))
+    Some(
+        PathBuf::from(base)
+            .join("voxtype")
+            .join("cancelled_take.wav"),
+    )
 }
 
 /// Seconds of `samples` (16 kHz mono) loud enough to be speech, by 20 ms frames.
@@ -69,7 +73,12 @@ fn write(dest: &std::path::Path, samples: &[f32]) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&tmp);
     {
         let file = open_private(&tmp)?;
-        let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
         let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
         for &s in samples {
             writer.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16)?;
@@ -83,12 +92,19 @@ fn write(dest: &std::path::Path, samples: &[f32]) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn open_private(p: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
 }
 
 #[cfg(not(unix))]
 fn open_private(p: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(p)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
 }
 
 /// Whether a take is there to bring back (and still within [`KEEP_SECS`]).
@@ -118,7 +134,10 @@ fn read(p: &std::path::Path) -> Option<Vec<f32>> {
     if reader.spec().sample_rate != RATE || reader.spec().channels != 1 {
         return None;
     }
-    reader.samples::<i16>().map(|s| s.ok().map(|v| v as f32 / 32767.0)).collect()
+    reader
+        .samples::<i16>()
+        .map(|s| s.ok().map(|v| v as f32 / 32767.0))
+        .collect()
 }
 
 /// Remove a kept take, if any.
@@ -154,7 +173,9 @@ mod tests {
     use super::*;
 
     fn tone(secs: f32, amp: f32) -> Vec<f32> {
-        (0..(secs * RATE as f32) as usize).map(|i| amp * (i as f32 * 0.05).sin()).collect()
+        (0..(secs * RATE as f32) as usize)
+            .map(|i| amp * (i as f32 * 0.05).sin())
+            .collect()
     }
 
     #[test]
@@ -164,7 +185,12 @@ mod tests {
         let p = dir.join("cancelled.wav");
         std::fs::write(&p, b"x").unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(KEEP_SECS + 60);
-        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         assert!(!fresh(&p));
         std::fs::write(dir.join("new.wav"), b"x").unwrap();
         assert!(fresh(&dir.join("new.wav")));
@@ -188,13 +214,19 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         assert!(available());
         let back = take().unwrap();
         assert_eq!(back.len(), samples.len());
         assert!(!p.exists() && take().is_none(), "recovered once, then gone");
         assert!(keep(&samples));
-        assert!(!keep(&tone(0.5, 0.3)) && available(), "a slip of the key after a real cancel leaves that take there");
+        assert!(
+            !keep(&tone(0.5, 0.3)) && available(),
+            "a slip of the key after a real cancel leaves that take there"
+        );
     }
 }

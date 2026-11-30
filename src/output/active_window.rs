@@ -128,7 +128,10 @@ pub(crate) async fn focused_identity() -> Option<(String, Option<u64>)> {
     let (compositor, json) = query_window().await?;
     let window: Value = serde_json::from_str(&json).ok()?;
     let (address, pid) = match compositor {
-        Compositor::Hyprland => (window["address"].as_str()?.to_owned(), window["pid"].as_u64()),
+        Compositor::Hyprland => (
+            window["address"].as_str()?.to_owned(),
+            window["pid"].as_u64(),
+        ),
         Compositor::Niri => (window["id"].as_u64()?.to_string(), window["pid"].as_u64()),
         Compositor::Sway => {
             let node = find_focused_sway_node(&window)?;
@@ -244,7 +247,13 @@ mod tests {
 
     #[test]
     fn kuwais_own_kitty_windows_are_terminals() {
-        for class in ["drop-term", "float-term", "kuwai-console", "kuwai-edit", "kuwai-monitor"] {
+        for class in [
+            "drop-term",
+            "float-term",
+            "kuwai-console",
+            "kuwai-edit",
+            "kuwai-monitor",
+        ] {
             assert!(is_terminal_class(class), "{class}");
         }
         assert!(!is_terminal_class("kuwai-shell"));
