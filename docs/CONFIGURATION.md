@@ -786,6 +786,20 @@ so a noise-gated microphone that stays at zero until you speak is only stopped
 if you say nothing for the whole window. It plays the error cue and shows a
 notification naming the audio source.
 
+It also stops a capture whose source sends no audio at all: one second after
+the window would have ended, a source that has delivered under half the
+window's samples, none of them non-zero, is reported as sending no audio. On
+PipeWire it reads the graph (`pw-dump`) a second into the recording and again
+a second later, and stops a recording whose source has inputs with nothing
+linked to them, such as a virtual source whose chain was unlinked or a
+filter-chain source whose capture side lost its microphone. Device sources
+are not checked this way.
+
+The source named is the one voxtype records from: `[audio] device` when it is
+set, else `PIPEWIRE_NODE` or `PULSE_SOURCE` from the daemon's environment
+(for example a `systemctl --user edit voxtype` drop-in), else the default
+source.
+
 ```toml
 [audio.dead_input]
 enabled = true

@@ -2696,6 +2696,13 @@ impl Daemon {
             &self.config.audio.dead_input,
         );
         self.dead_input_rx = Some(report_rx);
+        // The link check reads the host's PipeWire graph; daemon tests run
+        // on fake captures and must not depend on the machine's sources.
+        if !cfg!(test) {
+            let reporter = guard.unlinked_reporter();
+            let device = self.config.audio.device.clone();
+            tokio::spawn(async move { reporter.run(&device).await });
+        }
         Some(guard)
     }
 
@@ -4751,20 +4758,13 @@ impl Daemon {
         let source = audio::input_guard::source_label(&self.config.audio.device).await;
         tracing::warn!(
             source = %source,
+            cause = ?report.cause,
             peak_dbfs = report.peak_dbfs,
             threshold_dbfs = report.threshold_dbfs,
             "microphone delivered no audible input; recording stopped"
         );
-        notification::send_alert(
-            "Microphone silent",
-            &format!(
-                "No sound from {} in the first {:.1} seconds. \
-                 Check that the microphone is powered on and unmuted.",
-                source,
-                report.window_ms as f32 / 1_000.0,
-            ),
-        )
-        .await;
+        let (title, body) = audio::input_guard::alert_text(&report, &source);
+        notification::send_alert(title, &body).await;
     }
 
     /// Start a streaming-mode audio capture.

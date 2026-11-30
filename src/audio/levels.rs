@@ -700,7 +700,30 @@ pub fn spawn_counted_chunk_pump(
         let mut frames =
             (sink.is_some() || speech_tracker.is_some()).then(|| Vec::with_capacity(8));
 
-        while let Some(chunk) = chunk_rx.recv().await {
+        loop {
+            // The guard also decides at its deadline: a source that sends
+            // no buffers would otherwise never wake this loop.
+            let next = match guard.as_ref().map(DeadInputGuard::deadline) {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    chunk = chunk_rx.recv() => Some(chunk),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                },
+                None => Some(chunk_rx.recv().await),
+            };
+            let chunk = match next {
+                Some(Some(chunk)) => chunk,
+                Some(None) => break,
+                None => {
+                    if let Some(mut expired) = guard.take() {
+                        expired.expire();
+                    }
+                    if frames.is_none() && streaming_tx.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             if let Some(active_guard) = guard.as_mut() {
                 if active_guard.observe(&chunk) {
                     guard = None;

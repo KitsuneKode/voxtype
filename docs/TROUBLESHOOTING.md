@@ -709,6 +709,12 @@ recording was exactly zero. This usually means the
 selected microphone is off, muted in hardware, or asleep. The notification
 names the audio source that stayed silent.
 
+"Microphone sends no audio" means the source delivered almost no samples at
+all, and "Microphone not connected" that it has nothing linked to its input
+(a virtual source such as EasyEffects', or a filter-chain source, whose
+input was unlinked). Check the links with `pw-link -l` or a patchbay such as
+`qpwgraph`, or restart what feeds the source.
+
 **Solution:** Turn the microphone on, unmute it, or select another source:
 
 ```bash

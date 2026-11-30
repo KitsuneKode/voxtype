@@ -30,11 +30,11 @@ can do it from outside), **drop**.
 |---|---|---|---|
 | upstream already | 3 | 4 | delivered signal, OSD on the focused monitor, clipboard restore |
 | open | 11 | 33 | #925, #1122 + #923, final pass (#1131), #1155, rescoring (#1131 → parakeet-rs), preedit driver (#1131, later), #1130, #1154, #926, #1128, #1129 |
-| upstreamable | 11 | 15 | ORT per-shape memory (to parakeet-rs), `pad_secs`, `streaming_max_pause_secs`, profile `terms_file` reload, idle unload + cold load, status backend, paste timing, cancelled-take recovery, `last_take.wav`, wtype/ydotool on stdin, short-tap state |
+| upstreamable | 12 | 16 | ORT per-shape memory (to parakeet-rs), `pad_secs`, `streaming_max_pause_secs`, profile `terms_file` reload, idle unload + cold load, status backend, paste timing, cancelled-take recovery, `last_take.wav`, wtype/ydotool on stdin, short-tap state, dead-input guard for silent sources (new on this branch) |
 | shuush | 9 | 30 | `read_field`, streamed cleanup, post-process cancel/skip, `paste_over_chars`, take queue, privacy and take identity, OSD host, kitsune-hud, patched wtype |
 | daemon | 3 | 8 | warm mic and pre-roll, dead-mic reopen, adaptive `release_tail_ms` |
 | drop | 4 | 4 | skip-final-pass-when-clean, OSD pixel offsets, ALSA double enumeration, `parakeet_eval` |
-| | **41** | **94** | |
+| | **42** | **95** | |
 
 The same 94 commits in the classes of Shuush's
 `docs/ARCHITECTURE-voxtype-layer.md` (branch `docs/voxtype-layer`, written
@@ -116,6 +116,7 @@ and the final pass, Shuush post-processing, kuwai's island hosting the OSD.
 | Feature | What it does for the owner | Commits, size | Status | Stock voxtype instead | Needed |
 |---|---|---|---|---|---|
 | Warm microphone and pre-roll | The microphone stays open `warm_mic_secs` after a take and the next take starts with up to `pre_roll_ms` of audio from before the key; caps; whisper-cli keeps its WAV path; shutdown closes the mic; pre-roll never reaches saved audio | `42748d86` `9f9aa09d` `5c6be799` `c7621700` `c198e150` `828874e2`, +1,008/−216 | daemon. Upstream: an issue first, tied to #651 and #1120 | The first syllable can be lost while the device opens | Yes, `warm_mic_secs = 3` |
+| Dead-input guard for sources that send nothing (this branch) | `[audio.dead_input]` also stops a take whose source sends no buffers at all, or whose inputs have nothing linked to them (PipeWire graph, checked 1 s and 2 s into the take), and the alert names the source actually recorded from (`PIPEWIRE_NODE` / `PULSE_SOURCE`, not the default) | one commit on `sync/upstream-dev-2026-11-30` (`src/audio/input_guard.rs`, `levels.rs`) | upstreamable: a fix to upstream's own guard (#1131 asks for an issue per feature; this is a bug report: the 30 Nov `easyeffects_source` outage, silent takes for hours, no alert) | The guard counts its window in samples, so a source sending no buffers is never judged; it names `pactl get-default-source`, which is not the recorded source when the ALSA plugin is pointed elsewhere | Yes |
 | Dead-mic reopen | A take whose (resumed warm) stream gives exact digital zeros for 300 ms is reopened once, and the user is told | `6a809eda`, +261/−33 | daemon, with the warm mic. Upstreamable as a step before `[audio.dead_input]` gives up | `[audio.dead_input]` stops the take after 5 s of zeros | Yes, with the warm mic |
 | Adaptive `release_tail_ms` | A stop on running speech keeps recording until 150 ms of silence or the cap (400 ms in the owner's config); a silent take stops after 70 ms | `51a512f2`, +802/−3 | daemon (needs the capture path). Upstream: issue first | Stops at the key release; Shuush's toggle can only delay the stop by a fixed time | Yes |
 | Media duck and restore | Ducked media comes back at full volume when the player re-creates its stream, and at once at exit | `77040025` `9be6b224`, +328/−25 | open: #1128, reviewed (#1126 overlaps) | Media can stay ducked | Yes, `duck_media = true` |
@@ -184,6 +185,7 @@ streaming-stop and recovery ones in full.
 | `src/failed_recording.rs` | Upstream's, with the fork's privacy check | A cancelled or failed take keeps no audio unless its field is known not to be private |
 | `src/daemon.rs` late-start guard (#1004) | Upstream's, only with `queue_dictations` off | A queued start is meant to be taken |
 | `src/daemon.rs` `end_streaming` | Hand-merged in `50d56944` | Upstream's recovery runs only when no final pass is pending; the final pass decides an on_stop take's text |
+| `src/audio/input_guard.rs`, `levels.rs` | Upstream's guard, extended (this branch) | A real bug: the window counts down per sample and the pump wakes only on a chunk, so a source with no buffers (30 Nov, `easyeffects_source` unlinked for hours) never got a verdict, and the alert named the default source instead of the one recorded from. Now a wall-clock deadline, a PipeWire link check, and the recorded source's name |
 | `src/audio/cpal_capture.rs` | Both: the fork's 300 ms dead-mic reopen, then upstream's `[audio.dead_input]` | Not a duplicate: the fork reopens a resumed warm stream that went silent; upstream stops a truly dead device after 5 s |
 | `[streaming_recovery]` vs the final-pass retry | Both | Upstream re-decodes the whole take with the batch engine (the same allocation that failed); the fork retries in 10 s pieces first |
 | Vendored `crates/parakeet-rs` | Not reformatted | Kept byte-for-byte as vendored plus the patch, so a later swap to a git dependency diffs cleanly; `cargo fmt --check` reports only that crate |
