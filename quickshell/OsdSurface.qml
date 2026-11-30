@@ -23,7 +23,6 @@ import QtQuick.Effects
 import QtQuick.Shapes
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 import "voxtype-shared" as VT
 
 PanelWindow {
