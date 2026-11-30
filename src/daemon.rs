@@ -1599,6 +1599,9 @@ fn read_model_override() -> Option<String> {
 /// Result type for transcription task
 type TranscriptionResult = std::result::Result<String, crate::error::TranscribeError>;
 
+/// A running final pass: its text (none when it failed) and the audio it decoded.
+type FinalPassTask = tokio::task::JoinHandle<(Option<String>, Arc<Vec<f32>>)>;
+
 /// Background construction of a transcriber.
 type TranscriberLoadTask = tokio::task::JoinHandle<
     std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
@@ -1730,7 +1733,7 @@ pub struct Daemon {
     /// `None` result = keep the streamed text.
     /// Yields the final text (`None` = keep the streamed text) and the
     /// recording, which `end_streaming` may still need for the VAD gate.
-    final_pass_task: Option<tokio::task::JoinHandle<(Option<String>, Arc<Vec<f32>>)>>,
+    final_pass_task: Option<FinalPassTask>,
     /// Complete capture retained for a streaming session. AudioCapture keeps
     /// this independently of the backend tap so a failed stream can fall back
     /// to ordinary batch transcription.

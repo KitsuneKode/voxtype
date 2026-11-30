@@ -671,10 +671,12 @@ async fn media_is_restored_without_a_fade_on_exit() {
             .map(str::to_string)
             .collect()
     };
-    let mut config = crate::config::AudioConfig::default();
-    config.duck_media = true;
-    config.duck_media_volume_percent = 30;
-    config.duck_media_fade_ms = 1500;
+    let mut config = crate::config::AudioConfig {
+        duck_media: true,
+        duck_media_volume_percent: 30,
+        duck_media_fade_ms: 1500,
+        ..Default::default()
+    };
     let media = recording_media::Media::default();
 
     let lease = media

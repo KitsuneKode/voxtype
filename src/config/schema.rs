@@ -3964,18 +3964,17 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "parakeet.vocabulary_boost" => json!(pk().vocabulary_boost),
         "parakeet.idle_unload_secs" => json!(pk().idle_unload_secs),
         "parakeet.cpu.threads" => pk().cpu.threads.map_or(Json::Null, |n| json!(n)),
-        "parakeet.cpu.streaming_chunk_secs" => pk()
-            .cpu
-            .streaming_chunk_secs
-            .map_or(Json::Null, |v| f32_json(v)),
+        "parakeet.cpu.streaming_chunk_secs" => {
+            pk().cpu.streaming_chunk_secs.map_or(Json::Null, f32_json)
+        }
         "parakeet.cpu.streaming_left_context_secs" => pk()
             .cpu
             .streaming_left_context_secs
-            .map_or(Json::Null, |v| f32_json(v)),
+            .map_or(Json::Null, f32_json),
         "parakeet.cpu.streaming_right_context_secs" => pk()
             .cpu
             .streaming_right_context_secs
-            .map_or(Json::Null, |v| f32_json(v)),
+            .map_or(Json::Null, f32_json),
         "streaming.interval_secs" => json!(cfg.streaming.unwrap_or_default().interval_secs),
         "streaming.max_buffer_secs" => json!(cfg.streaming.unwrap_or_default().max_buffer_secs),
         "streaming.min_speech_rms" => json!(cfg.streaming.unwrap_or_default().min_speech_rms),

@@ -328,6 +328,8 @@ pub(super) fn execution_label(config: &ExecutionConfig) -> &'static str {
 /// got to sleep: 200 s of CPU across 9 threads for 70 s of dictation on the
 /// GPU path, the fans up for something the GPU was doing. With spinning off
 /// they block between runs, and a run starts microseconds later instead.
+// The large error is ort's own `Error<SessionBuilder>`, not ours to box.
+#[allow(clippy::result_large_err)]
 pub(super) fn no_spin(config: ExecutionConfig) -> ExecutionConfig {
     config.with_custom_configure(|builder| {
         builder

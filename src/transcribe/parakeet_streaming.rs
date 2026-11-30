@@ -388,13 +388,20 @@ fn ends_in_speech(samples: &[f32]) -> bool {
         return true;
     }
     let rms = |w: &[f32]| (w.iter().map(|v| v * v).sum::<f32>() / w.len() as f32).sqrt();
-    let mut windows: Vec<f32> = samples.chunks_exact(WINDOW).map(rms).collect();
+    let mut windows: Vec<f32> = samples
+        .as_chunks::<WINDOW>()
+        .0
+        .iter()
+        .map(|w| rms(w))
+        .collect();
     let tenth = windows.len() / 10;
     let floor = *windows.select_nth_unstable_by(tenth, f32::total_cmp).1;
     // Most of the tail, not its average: a key-release click is one loud window.
     let loud = samples[samples.len() - TAIL..]
-        .chunks_exact(WINDOW)
-        .filter(|w| rms(w) > 4.0 * floor.max(1e-4))
+        .as_chunks::<WINDOW>()
+        .0
+        .iter()
+        .filter(|w| rms(w.as_slice()) > 4.0 * floor.max(1e-4))
         .count();
     loud * 2 >= TAIL / WINDOW
 }

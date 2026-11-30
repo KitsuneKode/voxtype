@@ -86,7 +86,7 @@ pub fn plan_segments(audio: &[f32], sample_rate: u32, max_secs: f32) -> Vec<(usi
         let (mut best, mut best_len) = (None, 0usize);
         let mut run_start = None;
         for i in lo..=hi {
-            let quiet = i < hi && db[i] < threshold;
+            let quiet = i < hi && db.get(i).is_some_and(|&d| d < threshold);
             match (quiet, run_start) {
                 (true, None) => run_start = Some(i),
                 (false, Some(s)) => {
