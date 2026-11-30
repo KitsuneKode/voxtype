@@ -10326,7 +10326,8 @@ while True:
                     .env("XDG_CONFIG_HOME", scratch.path().join("config"))
                     .env_remove("DBUS_SESSION_BUS_ADDRESS")
                     .env_remove("WAYLAND_DISPLAY")
-                    .env_remove("DISPLAY");
+                    .env_remove("DISPLAY")
+                    .env_remove("VOXTYPE_LOG_CONTENT");
             },
         ) {
             return;
@@ -10377,21 +10378,17 @@ while True:
             );
             assert!(logged.contains("Post-processed: changed: true"), "{logged}");
 
-            // The words as recognized, after cleanup and after
-            // post-processing.
-            let stages = ["at the quarry", "at the harbour", "AT THE HARBOUR"];
-            if level == tracing::Level::INFO {
-                let lowered = logged.to_lowercase();
-                for words in ["meet me", "quarry", "harbour", "at nine"] {
-                    assert!(
-                        !lowered.contains(words),
-                        "dictated text in the log at info: {logged}"
-                    );
-                }
-            } else {
-                for words in stages {
-                    assert!(logged.contains(words), "{words:?} not at debug: {logged}");
-                }
+            // Debug logging alone keeps lengths, not words: the words need
+            // VOXTYPE_LOG_CONTENT=1 as well (crate::logging::content).
+            let lowered = logged.to_lowercase();
+            for words in ["meet me", "quarry", "harbour", "at nine"] {
+                assert!(
+                    !lowered.contains(words),
+                    "dictated text in the log at {level}: {logged}"
+                );
+            }
+            if level == tracing::Level::DEBUG {
+                assert!(logged.contains("Transcribed: <29 chars>"), "{logged}");
             }
         }
     }

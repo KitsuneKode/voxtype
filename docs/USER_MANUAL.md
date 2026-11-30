@@ -3454,23 +3454,24 @@ journalctl --user -u voxtype -f
 
 At the normal level voxtype does not log what you say. A dictation is logged as its length and the engine that produced it (`Transcribed 42 chars (whisper engine)`), and the same goes for meeting transcript lines, text that could not be typed or copied, and text sent to a post-processing command. This matters because the systemd service logs to the journal, which keeps what it is given for weeks or months: with the text in it, the journal would hold everything you dictate even with [dictation history](#voxtype-history), `[audio] keep_failed_recordings` and `[output] keep_undelivered_text` turned off.
 
-The text is logged at debug level, which is off unless you turn it on. Turn it on when you are reporting a recognition problem and want the log to show what the engine heard:
+The text is logged at debug level with `VOXTYPE_LOG_CONTENT=1` set as well; both are off unless you turn them on. Debug logging alone logs `<42 chars>` where the words would be. Turn both on when you are reporting a recognition problem and want the log to show what the engine heard:
 
 ```bash
 # In a terminal, with the service stopped
 systemctl --user stop voxtype
-voxtype -v
+VOXTYPE_LOG_CONTENT=1 voxtype -v
 
-# Or for the service: add the variable, restart, reproduce the problem
+# Or for the service: add the variables, restart, reproduce the problem
 systemctl --user edit voxtype
 #   [Service]
 #   Environment=RUST_LOG=voxtype=debug,warn
+#   Environment=VOXTYPE_LOG_CONTENT=1
 systemctl --user restart voxtype
 journalctl --user -u voxtype -f
 # If that prints nothing: journalctl _SYSTEMD_USER_UNIT=voxtype.service -f
 ```
 
-Remove the `Environment=` line and restart the service when you are done, or the journal keeps collecting what you dictate. A debug log contains your dictations, so read it before you attach it to a bug report.
+Remove the `Environment=` lines and restart the service when you are done, or the journal keeps collecting what you dictate. A debug log contains your dictations, so read it before you attach it to a bug report.
 
 Two things are logged as they come, at any level: the output of a command you configured (`post_meeting_command`, and the error output of a failing post-processing command or hook), and meeting titles.
 

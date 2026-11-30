@@ -5293,10 +5293,11 @@ email subjects, document names and URLs. Also
   holds the length of each dictation and its engine, for example
   `Transcribed 42 chars (whisper engine)`, and history's own log lines (a
   write that failed, retention, a settings change) carry no text. The words
-  are logged only at debug level, which is off unless you turn it on with
-  `voxtype -v` or `RUST_LOG`. While it is on, the journal keeps every
-  dictation whatever the history settings say, a paused or excluded one
-  included. See [RUST_LOG](#rust_log).
+  are logged only at debug level, and only with `VOXTYPE_LOG_CONTENT=1` set
+  as well: debug logging alone (`voxtype -v` or `RUST_LOG`) logs lengths in
+  their place. While both are on, the journal keeps every dictation whatever
+  the history settings say, a paused or excluded one included. See
+  [RUST_LOG](#rust_log).
 - voxtype does not control what happens to the text after it hands it over:
   `output.mode = "file"` writes it to the file you named, and an
   `[output.post_process]` command receives the text and can keep it.
@@ -5524,16 +5525,17 @@ RUST_LOG=voxtype=trace voxtype
 
 **Dictated text and the log.** At the default level (info) voxtype does not log what you say. A dictation is logged as its length and its engine, for example `Transcribed 42 chars (whisper engine)`, and meeting transcript lines, undelivered text and post-processed text are logged the same way. The systemd service logs to the journal, so this is what keeps your words out of `journalctl --user -u voxtype` (and `journalctl _SYSTEMD_USER_UNIT=voxtype.service`, which reads the same log when [the user journal has no voxtype entries](TROUBLESHOOTING.md#the-user-journal-has-no-voxtype-entries)) when `[history]`, `[audio] keep_failed_recordings` and `[output] keep_undelivered_text` are off.
 
-The text is logged at debug level (`voxtype -v`, or `RUST_LOG=voxtype=debug`), which you turn on yourself, typically to show what the engine heard in a report about a recognition problem. For the service:
+The text is logged at debug level (`voxtype -v`, or `RUST_LOG=voxtype=debug`) with `VOXTYPE_LOG_CONTENT=1` also set, both of which you turn on yourself, typically to show what the engine heard in a report about a recognition problem. Debug logging without `VOXTYPE_LOG_CONTENT=1` logs `<42 chars>` where the words would be, so `-v` for a timing problem records no dictation. For the service:
 
 ```bash
 systemctl --user edit voxtype
 #   [Service]
 #   Environment=RUST_LOG=voxtype=debug,warn
+#   Environment=VOXTYPE_LOG_CONTENT=1
 systemctl --user restart voxtype
 ```
 
-Remove the line and restart when you are done: while it is set, the journal keeps every dictation. See [Troubleshooting](TROUBLESHOOTING.md#dictated-text-in-the-log) for the lines to look for.
+Remove the lines and restart when you are done: while they are set, the journal keeps every dictation. See [Troubleshooting](TROUBLESHOOTING.md#dictated-text-in-the-log) for the lines to look for.
 
 ### XDG_CONFIG_HOME
 

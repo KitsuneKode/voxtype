@@ -2629,7 +2629,7 @@ It takes the same options (`-f`, `-n 50`, `-b`, `--since "5 min ago"`) and pipes
 
 ### Dictated text in the log
 
-At the default level the log does not contain what you say: a dictation is logged as its length and its engine (`Transcribed 42 chars (whisper engine)`). To see what the engine heard, which is what a report about wrong or missing words needs, turn on debug logging as above and look for these lines:
+At the default level the log does not contain what you say: a dictation is logged as its length and its engine (`Transcribed 42 chars (whisper engine)`). To see what the engine heard, which is what a report about wrong or missing words needs, turn on debug logging as above, set `VOXTYPE_LOG_CONTENT=1` in the same place (`Environment=VOXTYPE_LOG_CONTENT=1` for the service; debug logging alone shows `<42 chars>` in place of the words), and look for these lines:
 
 ```bash
 journalctl --user -u voxtype --since "5 min ago" | grep -E "Transcribed:|text:|After text processing|Post-processed result"
@@ -2641,7 +2641,7 @@ journalctl --user -u voxtype --since "5 min ago" | grep -E "Transcribed:|text:|A
 - `After text processing: "..."`: after replacements, spoken punctuation and the other `[text]` steps
 - `Post-processed result: "..."`: after the `[output.post_process]` command
 
-With debug logging on, the journal keeps every dictation until it rotates out, so turn it off again afterwards. A debug log contains your dictations: read it before you attach it to an issue, and cut out anything you do not want to publish.
+With content logging on, the journal keeps every dictation until it rotates out, so turn it off again afterwards. A debug log contains your dictations: read it before you attach it to an issue, and cut out anything you do not want to publish.
 
 ### Debug specific components
 

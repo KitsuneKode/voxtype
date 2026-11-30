@@ -330,6 +330,10 @@ fn the_docs_say_dictated_text_is_not_logged_by_default_and_how_to_see_it() {
             "{name} must say how to turn on debug logging to see the text"
         );
         assert!(
+            doc.contains("VOXTYPE_LOG_CONTENT=1"),
+            "{name} must say that debug logging shows the words only with VOXTYPE_LOG_CONTENT=1"
+        );
+        assert!(
             !doc.contains("[INFO] Transcribed: \""),
             "{name} shows the transcription in the log at info"
         );
@@ -338,7 +342,7 @@ fn the_docs_say_dictated_text_is_not_logged_by_default_and_how_to_see_it() {
     // What the docs promise is what the daemon does.
     let daemon = std::fs::read_to_string(format!("{root}/src/daemon.rs")).unwrap();
     assert!(
-        daemon.contains(r#"tracing::debug!("Transcribed: {:?}", text)"#)
+        daemon.contains(r#"tracing::debug!("Transcribed: {:?}", crate::logging::content(&text))"#)
             && daemon.contains(r#""Transcribed {} chars ({} engine)""#),
         "the daemon's transcription lines changed: bring the docs' examples of them \
          (\"Transcribed 42 chars (whisper engine)\", \"Transcribed: ...\" at debug) in line, \

@@ -338,6 +338,7 @@ fn the_privacy_note_says_where_dictated_words_are_kept_and_what_the_log_holds() 
         "journalctl --user -u voxtype",
         "Transcribed 42 chars (whisper engine)",
         "logged only at debug level",
+        "`VOXTYPE_LOG_CONTENT=1`",
         "the journal keeps every dictation whatever the history settings say",
     ] {
         assert!(
@@ -360,7 +361,9 @@ fn the_privacy_note_says_where_dictated_words_are_kept_and_what_the_log_holds() 
     let daemon = std::fs::read_to_string(format!("{root}/src/daemon.rs")).unwrap();
     assert!(
         daemon.contains(r#""Transcribed {} chars ({} engine)""#)
-            && daemon.contains(r#"tracing::debug!("Transcribed: {:?}", text)"#)
+            && daemon.contains(
+                r#"tracing::debug!("Transcribed: {:?}", crate::logging::content(&text))"#
+            )
             && !daemon.contains(r#"tracing::info!("Transcribed: {:?}", text)"#),
         "the daemon's transcription log lines changed: rewrite the Privacy note in \
          docs/CONFIGURATION.md to match, then update this test"
