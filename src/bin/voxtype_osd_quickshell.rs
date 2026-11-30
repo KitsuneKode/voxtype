@@ -63,8 +63,9 @@ use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use voxtype::config;
 use voxtype::osd::config::{OsdConfig, OsdPaletteSource};
@@ -171,11 +172,36 @@ fn main() -> ExitCode {
     // style files, so there is no second Quickshell. This launcher still
     // writes the style file (above) and stays alive for the daemon's
     // supervisor. If the host's pid file is missing or its process is gone
-    // for a few seconds, it falls through and launches the normal Quickshell
-    // OSD, so the transcription UI is never lost.
+    // for a few seconds, it launches the normal Quickshell OSD as its child,
+    // so the transcription UI is never lost, and stops that child once the
+    // host is back, so there are never two OSDs.
     if let Some(host) = env::var_os("VOXTYPE_OSD_HOST").filter(|h| !h.is_empty()) {
-        wait_for_external_host(Path::new(&host));
-        tracing::warn!("external OSD host gone; launching the Quickshell OSD");
+        let pid_file = PathBuf::from(host);
+        loop {
+            wait_for_external_host(&pid_file);
+            tracing::warn!("external OSD host gone; launching the Quickshell OSD");
+            let mut cmd = Command::new(&qs_bin);
+            cmd.env("VOXTYPE_OSD_STYLE_FILE", &style_file);
+            cmd.arg("-p").arg(&shell_dir).args(&rest);
+            die_with_parent(&mut cmd);
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    eprintln!(
+                        "voxtype-osd-quickshell: failed to start '{}' with shell dir '{}': {err}",
+                        qs_bin.display(),
+                        shell_dir.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            match run_until_host_returns(child, HOST_RECHECK, || external_host_alive(&pid_file)) {
+                Standalone::Exited(code) => return ExitCode::from(code),
+                Standalone::HostBack => {
+                    tracing::info!("external OSD host is back; stopped the Quickshell OSD")
+                }
+            }
+        }
     }
 
     let mut cmd = Command::new(&qs_bin);
@@ -234,6 +260,93 @@ fn wait_for_external_host(pid_file: &Path) {
         }
         std::thread::sleep(tick);
     }
+}
+
+/// How often a standalone OSD started in host mode looks for the host.
+const HOST_RECHECK: Duration = Duration::from_secs(2);
+/// Checks in a row that must find the host alive before the standalone OSD
+/// is stopped: a shell that is restarting can be up for a moment and go again.
+const HOST_BACK_CHECKS: u32 = 2;
+
+#[derive(Debug, PartialEq)]
+enum Standalone {
+    /// The standalone OSD exited by itself, with this code.
+    Exited(u8),
+    /// The host came back and the standalone OSD was stopped.
+    HostBack,
+}
+
+/// Wait on the standalone OSD `child` until it exits, or until `host_alive`
+/// has held for [`HOST_BACK_CHECKS`] checks `tick` apart, then stop it.
+fn run_until_host_returns(
+    mut child: Child,
+    tick: Duration,
+    mut host_alive: impl FnMut() -> bool,
+) -> Standalone {
+    let mut alive_checks = 0;
+    loop {
+        std::thread::sleep(tick);
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return Standalone::Exited(exit_code(status)),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot poll the Quickshell OSD");
+                return Standalone::Exited(1);
+            }
+        }
+        alive_checks = if host_alive() { alive_checks + 1 } else { 0 };
+        if alive_checks >= HOST_BACK_CHECKS {
+            stop_child(&mut child);
+            return Standalone::HostBack;
+        }
+    }
+}
+
+fn exit_code(status: std::process::ExitStatus) -> u8 {
+    status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1)
+}
+
+/// SIGTERM, then SIGKILL if it is still running 3 s later; always reaped.
+fn stop_child(child: &mut Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    for _ in 0..30 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The standalone OSD is this launcher's child, not its exec: it must not
+/// outlive the launcher when the daemon's supervisor kills it.
+fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: prctl and getppid are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other(
+                        "launcher exited before the OSD started",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 fn print_help() {
@@ -668,6 +781,33 @@ mod tests {
         let (_, _, config, _, rest) = parse_args(&args);
         assert_eq!(config.as_deref(), Some(Path::new("/tmp/config.toml")));
         assert_eq!(rest, vec!["extra".to_string()]);
+    }
+
+    #[test]
+    fn the_standalone_osd_stops_once_the_host_is_back() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let outcome = run_until_host_returns(child, Duration::from_millis(10), || true);
+        assert_eq!(outcome, Standalone::HostBack);
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the standalone OSD is gone"
+        );
+    }
+
+    #[test]
+    fn a_host_that_flickers_leaves_the_standalone_osd_running() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 0.3; exit 3"])
+            .spawn()
+            .unwrap();
+        let mut alive = false;
+        let outcome = run_until_host_returns(child, Duration::from_millis(10), || {
+            alive = !alive;
+            alive
+        });
+        assert_eq!(outcome, Standalone::Exited(3));
     }
 
     #[test]
