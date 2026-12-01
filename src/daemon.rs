@@ -1613,7 +1613,16 @@ type TranscriberLoadTask = tokio::task::JoinHandle<
 struct PendingStreamingLoad {
     samples_rx: Option<tokio::sync::mpsc::Receiver<Vec<f32>>>,
     task: TranscriberLoadTask,
+    /// Loads already retried for this take (see `STREAMING_LOAD_RETRY_MS`).
+    attempt: usize,
 }
+
+/// A cold streaming load that fails while the take is still live is tried
+/// again after these waits, not abandoned: the mic keeps recording into
+/// `samples_rx`, and a stop meanwhile holds the recording for the model. The
+/// usual cause is a GPU another process filled for a moment (ORT's
+/// "BFCArena ... Failed to allocate memory"), which a second later is free.
+const STREAMING_LOAD_RETRY_MS: [u64; 2] = [1000, 3000];
 
 /// How a streaming session ended, for `end_streaming`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2963,6 +2972,7 @@ impl Daemon {
                 self.streaming_load_task = Some(PendingStreamingLoad {
                     samples_rx: Some(samples_rx),
                     task,
+                    attempt: 0,
                 });
                 None
             }
@@ -3088,6 +3098,23 @@ impl Daemon {
                 t
             }
             Ok(Err(e)) => {
+                if let Some(&wait) = STREAMING_LOAD_RETRY_MS.get(pending.attempt) {
+                    if state.is_streaming() {
+                        tracing::warn!(
+                            "Failed to load streaming transcriber: {}; the recording continues, loading again in {} ms",
+                            e,
+                            wait
+                        );
+                        let config = self.config.clone();
+                        pending.task = tokio::task::spawn_blocking(move || {
+                            std::thread::sleep(Duration::from_millis(wait));
+                            crate::transcribe::create_transcriber(&config).map(Arc::from)
+                        });
+                        pending.attempt += 1;
+                        self.streaming_load_task = Some(pending);
+                        return;
+                    }
+                }
                 tracing::error!("Failed to load streaming transcriber: {}", e);
                 self.fail_streaming_load(state, audio_capture, streaming_session, streaming_chain)
                     .await;
@@ -10202,6 +10229,10 @@ while True:
         daemon.preload_at_startup(&mut manager, true).await;
         assert!(daemon.model_failed_at_startup);
         assert!(daemon.transcriber_preloaded.is_none());
+        // The status reads this marker; the tooltip tests expect it gone.
+        let marker = Config::runtime_dir().join(crate::status_json::MODEL_UNAVAILABLE_FILE);
+        assert!(marker.exists(), "the failure is marked for the status");
+        let _ = std::fs::remove_file(marker);
     }
 
     #[tokio::test]
@@ -12047,6 +12078,113 @@ while True:
         assert!(daemon.transcriber_preloaded.is_some());
     }
 
+    fn failed_streaming_load(
+        attempt: usize,
+    ) -> (
+        PendingStreamingLoad,
+        std::result::Result<
+            std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
+            tokio::task::JoinError,
+        >,
+    ) {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Vec<f32>>(8);
+        let task = tokio::spawn(async {
+            Err::<Arc<dyn Transcriber>, _>(crate::error::TranscribeError::InitFailed(
+                "gpu full".into(),
+            ))
+        });
+        let loaded = Ok(Err(crate::error::TranscribeError::InitFailed(
+            "BFCArena: Failed to allocate memory".into(),
+        )));
+        (
+            PendingStreamingLoad {
+                samples_rx: Some(rx),
+                task,
+                attempt,
+            },
+            loaded,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_cold_load_during_a_take_loads_again_and_keeps_recording() {
+        let mut daemon = parakeet_daemon(false);
+        let (pending, loaded) = failed_streaming_load(0);
+        let mut state = non_file_streaming_state();
+        let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
+
+        daemon
+            .complete_streaming_load(
+                pending,
+                loaded,
+                &mut state,
+                &mut audio_capture,
+                &mut handle,
+                &mut session,
+                &mut chain,
+            )
+            .await;
+
+        let retry = daemon
+            .streaming_load_task
+            .as_ref()
+            .expect("the load is tried again");
+        assert_eq!(retry.attempt, 1);
+        assert!(
+            retry.samples_rx.is_some(),
+            "the buffered mic audio goes to the retry"
+        );
+        assert!(state.is_streaming(), "the take is still live");
+        if let Some(p) = daemon.streaming_load_task.take() {
+            p.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cold_load_that_keeps_failing_ends_the_take_after_the_last_retry() {
+        let mut daemon = parakeet_daemon(false);
+        let (pending, loaded) = failed_streaming_load(STREAMING_LOAD_RETRY_MS.len());
+        let mut state = non_file_streaming_state();
+        let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
+
+        daemon
+            .complete_streaming_load(
+                pending,
+                loaded,
+                &mut state,
+                &mut audio_capture,
+                &mut handle,
+                &mut session,
+                &mut chain,
+            )
+            .await;
+
+        assert!(daemon.streaming_load_task.is_none());
+        assert!(matches!(state, State::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_failed_cold_load_after_the_take_ended_is_not_retried() {
+        let mut daemon = parakeet_daemon(false);
+        let (pending, loaded) = failed_streaming_load(0);
+        let mut state = State::Idle;
+        let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
+
+        daemon
+            .complete_streaming_load(
+                pending,
+                loaded,
+                &mut state,
+                &mut audio_capture,
+                &mut handle,
+                &mut session,
+                &mut chain,
+            )
+            .await;
+
+        assert!(daemon.streaming_load_task.is_none());
+    }
+
     #[tokio::test]
     async fn cold_streaming_load_caches_model_when_session_cancelled() {
         let mut daemon = parakeet_daemon(false);
@@ -12061,6 +12199,7 @@ while True:
         let pending = PendingStreamingLoad {
             samples_rx: Some(rx),
             task,
+            attempt: 0,
         };
         let mut state = State::Idle;
         let mut audio_capture = None;
