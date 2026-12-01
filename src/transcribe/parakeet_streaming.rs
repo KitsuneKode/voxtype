@@ -128,7 +128,9 @@ impl ParakeetStreamingTranscriber {
                 .or(config.threads)
                 .unwrap_or_else(performance_cores);
             tracing::info!("Parakeet on CPU with {} threads", threads);
-            super::parakeet::no_spin(ExecutionConfig::new().with_intra_threads(threads))
+            super::parakeet::with_graph_cache(super::parakeet::no_spin(
+                ExecutionConfig::new().with_intra_threads(threads),
+            ))
         });
         let backend = super::parakeet::execution_label(&final_exec);
         let handle = ParakeetUnifiedHandle::load(&model_path, Some(final_exec)).map_err(|e| {

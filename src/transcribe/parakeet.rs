@@ -301,7 +301,7 @@ pub(super) fn final_execution_config(config: &ParakeetConfig) -> ExecutionConfig
                 .or(config.threads)
                 .unwrap_or_else(performance_cores);
             tracing::info!("Parakeet on CPU with {} threads", threads);
-            no_spin(ExecutionConfig::new().with_intra_threads(threads))
+            with_graph_cache(no_spin(ExecutionConfig::new().with_intra_threads(threads)))
         }
     }
 }
@@ -391,15 +391,41 @@ pub(super) fn performance_cores() -> usize {
     }
 }
 
+/// Cache directory for ONNX Runtime optimized Parakeet graphs.
+/// Follows the `$XDG_CACHE_HOME/voxtype/<name>` convention used by OpenVINO.
+pub(super) fn parakeet_graph_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("voxtype")
+        .join("parakeet-ort")
+}
+
+/// Enable the on-disk ONNX Runtime optimized graph cache at
+/// `GraphOptimizationLevel::Level2` (`ORT_ENABLE_EXTENDED`).
+///
+/// ORT warns against serializing models above `ORT_ENABLE_EXTENDED` because
+/// Level 3 layout transforms (`NchwcTransformer` / `NhwcTransformer`) bake in
+/// hardware-specific layouts, and on CUDA (without `prefer_nhwc`) Level 3
+/// modifies zero nodes anyway. Caching at Level 2 captures all effective
+/// fusions (`QuickGeluFusion`, `CastFloat16Transformer`, `MatmulTransposeFusion`,
+/// constant folding, CSE) cleanly and skips re-running them on every load.
+pub(super) fn with_graph_cache(config: ExecutionConfig) -> ExecutionConfig {
+    config
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level2)
+        .with_graph_cache_dir(parakeet_graph_cache_dir())
+}
+
 /// Build the ONNX Runtime session config: the execution provider the
 /// features select, with `threads` intra-op threads when it is set. Unset
 /// keeps parakeet-rs's default of 4.
 pub(super) fn build_execution_config(threads: Option<usize>) -> Option<ExecutionConfig> {
-    let config = provider_execution_config().map(no_spin);
+    let config = provider_execution_config()
+        .map(no_spin)
+        .map(with_graph_cache);
     match threads {
         Some(n) => Some(
             config
-                .unwrap_or_else(|| no_spin(ExecutionConfig::default()))
+                .unwrap_or_else(|| with_graph_cache(no_spin(ExecutionConfig::default())))
                 .with_intra_threads(n),
         ),
         None => config,
@@ -727,6 +753,11 @@ mod tests {
     fn threads_set_the_onnx_intra_op_thread_count() {
         let config = build_execution_config(Some(12)).expect("threads set");
         assert_eq!(config.intra_threads, 12);
+        assert_eq!(
+            config.optimization_level,
+            ort::session::builder::GraphOptimizationLevel::Level2
+        );
+        assert_eq!(config.graph_cache_dir, Some(parakeet_graph_cache_dir()));
     }
 
     #[cfg(not(any(
