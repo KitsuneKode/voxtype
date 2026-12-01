@@ -418,6 +418,10 @@ name = "parakeet_bench"
 required-features = ["parakeet"]
 
 [[example]]
+name = "parakeet_load_bench"
+required-features = ["parakeet"]
+
+[[example]]
 name = "parakeet_eval"
 required-features = ["parakeet"]
 
