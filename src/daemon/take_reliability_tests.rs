@@ -628,6 +628,68 @@ async fn a_failed_final_pass_with_nothing_streamed_keeps_the_audio() {
     assert!(entries[0].audio_ref.is_some());
 }
 
+/// An on-stop streaming take whose final pass failed everywhere but that
+/// streamed some text: the streamed text still goes out, and the recording
+/// is kept (without its pre-roll) so `voxtype history retry` can redo it.
+#[tokio::test]
+async fn a_failed_final_pass_after_streamed_text_delivers_it_and_keeps_the_audio() {
+    const NAME: &str = "daemon::tests::history_contracts::a_failed_final_pass_after_streamed_text_delivers_it_and_keeps_the_audio";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    no_notifications(root.path());
+    let (mut daemon, _) = quiet_daemon(root.path());
+    daemon.config.audio.keep_failed_recordings = true;
+    let (pre, pressed) = (4000, 24000);
+    daemon.pre_roll_samples = pre;
+    let mut state = State::Streaming {
+        started_at: Instant::now(),
+        model_override: None,
+        partial_buffer: String::new(),
+        finalized_text: String::new(),
+        typed_chars: 0,
+        file_output_path: None,
+        defer_commit: true,
+    };
+    daemon.begin_osd_session(&state);
+    daemon.update_state("streaming");
+    let audio = Arc::new(warm_take(pre, pressed));
+    daemon.final_pass_task = Some(tokio::spawn(async move {
+        (Err("Failed to allocate memory".to_string()), audio)
+    }));
+    let mut session = StreamingSession::new();
+    session.commit_segment_silent("we were saying something");
+    let mut session = Some(session);
+
+    daemon
+        .end_streaming(
+            &mut state,
+            &mut None,
+            &mut None,
+            &mut session,
+            &mut None,
+            StreamingEndReason::Completed,
+        )
+        .await;
+    finish_transcription(&mut daemon).await;
+
+    let kept = kept_recordings();
+    assert_eq!(kept.len(), 1, "the recording is kept for a retry");
+    assert_eq!(wav_len(&kept[0]), pressed, "without its pre-roll");
+    assert_ne!(osd_outcome(), "audio_kept", "the take did land");
+    let typed = std::fs::read_to_string(root.path().join("transcript.txt")).unwrap_or_default();
+    assert!(
+        typed.contains("we were saying something"),
+        "the streamed text went out: {typed:?}"
+    );
+    let entries = wait_for_entries(root.path(), 1).await;
+    assert!(
+        entries[0].audio_ref.is_some(),
+        "history links the kept recording"
+    );
+}
+
 // Queued takes with `[output] take_window`.
 
 /// Shuush's toggle at a key-down: take `id` starts in window `0x<id>`.

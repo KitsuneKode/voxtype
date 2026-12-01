@@ -4302,7 +4302,12 @@ impl Daemon {
                         self.reset_to_idle(state).await;
                         return;
                     }
-                    Err(_) => None,
+                    // The streamed preview still goes out, but it isn't the
+                    // full decode: keep the recording so it can be redone.
+                    Err(_) => {
+                        self.keep_audio_for_retry(&audio).await;
+                        None
+                    }
                     Ok(text) => text,
                 };
                 if let Some(final_text) = final_text {
@@ -5332,6 +5337,42 @@ impl Daemon {
     /// (`audio_ref`), which `voxtype history retry` transcribes again. The
     /// pre-roll is cut off first, and a private take keeps nothing. Whether
     /// a file was written.
+    /// A take whose text went out as only its streamed preview (the final
+    /// pass failed on the GPU and the CPU): the recording is kept and linked
+    /// from its history entry for `voxtype history retry`. No notice, since
+    /// the take did land; the same rules as `keep_failed_audio` otherwise.
+    async fn keep_audio_for_retry(&self, audio: &[f32]) -> bool {
+        let audio = &audio[self.pre_roll_samples.min(audio.len())..];
+        if audio.is_empty()
+            || !self.config.audio.keep_failed_recordings
+            || !self.take_audio_may_be_kept()
+        {
+            return false;
+        }
+        let audio = audio.to_vec();
+        let saved =
+            tokio::task::spawn_blocking(move || crate::failed_recording::keep(true, &audio))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+        match saved {
+            Ok(Some(path)) => {
+                let reference = path.display().to_string();
+                self.history_note(|p| p.entry.audio_ref = Some(reference));
+                tracing::warn!(
+                    "Delivered the streamed text only; the recording is kept at {} for `voxtype history retry`",
+                    path.display()
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::error!("Could not keep the recording: {}", e);
+                false
+            }
+        }
+    }
+
     async fn keep_failed_audio(&self, audio: &[f32]) -> bool {
         let audio = &audio[self.pre_roll_samples.min(audio.len())..];
         if audio.is_empty() {
