@@ -28,6 +28,7 @@ pub mod deferred_notice;
 pub mod dotool;
 pub mod eitype;
 pub mod fallback;
+pub mod hypr_ipc;
 pub mod hyprland;
 pub mod incremental;
 // modifier_guard is evdev-based; macOS has its own osascript modifier handling.
@@ -44,6 +45,7 @@ pub mod preview;
 pub mod session;
 pub mod streaming;
 pub(crate) mod take;
+pub mod visit;
 pub mod wtype;
 pub mod xclip;
 pub mod xdotool;
@@ -685,6 +687,7 @@ fn report_hook_failure(hook_name: &str, reason: &str) {
 }
 
 /// Output configuration for the fallback chain
+#[derive(Clone)]
 pub struct OutputOptions<'a> {
     /// Present only for a dictation whose history is being collected.
     pub history_context: Option<&'a crate::history::recorder::DeliveryContext>,

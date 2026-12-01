@@ -56,6 +56,17 @@ impl TakeIdentity {
             private_at_start,
         })
     }
+    /// Tell Shuush the daemon takes this take's text to its window itself
+    /// (`[output] take_window`): `take_window` in the take's directory.
+    pub fn mark_take_window(&self) {
+        if self.target.is_some() {
+            let _ = fs::write(self.dir.join("take_window"), b"1");
+        }
+    }
+    /// The take's window, by its compositor address.
+    pub fn target_address(&self) -> Option<&str> {
+        self.target.as_ref().map(|(address, _)| address.as_str())
+    }
     pub fn private(&self) -> bool {
         self.private_at_start || self.dir.join("pp_private").exists()
     }

@@ -156,7 +156,11 @@ pub fn spawn() -> Result<Backend, SpawnError> {
     shared.alive.store(true, Ordering::Release);
     let (tx, rx) = std::sync::mpsc::channel();
     let app = App {
-        driver: Driver::new(shared.clone()),
+        driver: {
+            let mut driver = Driver::new(shared.clone());
+            driver.publish_to(crate::config::Config::runtime_dir());
+            driver
+        },
         sink: WlSink {
             manager,
             seat,

@@ -2615,9 +2615,10 @@ impl Daemon {
             use crate::history::Outcome;
             use osd::session::OutcomeKind;
             let decided = match outcome {
-                OutcomeKind::Ok | OutcomeKind::Delivered | OutcomeKind::ClipboardOnly => {
-                    Outcome::Delivered
-                }
+                OutcomeKind::Ok
+                | OutcomeKind::Delivered
+                | OutcomeKind::ClipboardOnly
+                | OutcomeKind::WindowClosed => Outcome::Delivered,
                 OutcomeKind::NoSpeech => Outcome::NoSpeech,
                 OutcomeKind::TooShort => Outcome::TooShort,
                 OutcomeKind::Empty => Outcome::Empty,
@@ -2995,11 +2996,22 @@ impl Daemon {
         if let Some(preedit) = &self.preedit {
             // Live sessions type finalized text mid-take, which the preedit
             // would sit on top of; only deferred delivery uses it.
+            let start = |shows: bool| output::preedit::TakeStart {
+                preview: self.streaming_preview.clone(),
+                target: self
+                    .config
+                    .output
+                    .take_window
+                    .then(|| self.take.as_ref()?.target_address().map(str::to_owned))
+                    .flatten(),
+                take: self.take.as_ref().map(|t| t.id.clone()),
+                shows,
+            };
             if self.config.output.preedit && defer_commit && file_output_path.is_none() && typed {
-                preedit.begin_with_preview(self.streaming_preview.clone());
+                preedit.begin_take(start(true));
                 self.preedit_take = true;
             } else if self.config.output.read_field && file_output_path.is_none() && typed {
-                preedit.begin_with_preview(self.streaming_preview.clone());
+                preedit.begin_take(start(false));
                 self.field_take = true;
             }
         }
@@ -3783,7 +3795,6 @@ impl Daemon {
         if self.preedit_take {
             if let Some(preedit) = &self.preedit {
                 preedit.set(text);
-                mark_live_in_field(preedit.text_input_active());
             }
         }
     }
@@ -8129,7 +8140,40 @@ impl Daemon {
                             final_text.chars().count()
                         );
                     }
-                    let chain_config = long_config.as_ref().unwrap_or(&output_config);
+                    // The take's window, when focus moved off it (`[output]
+                    // take_window`): visited for the text, or gone.
+                    let target = (self.config.output.take_window && !private)
+                        .then(|| self.take.as_ref()?.target_address().map(str::to_owned))
+                        .flatten();
+                    let spot = match &target {
+                        Some(address) => {
+                            let address = address.clone();
+                            tokio::task::spawn_blocking(move || output::visit::locate(&address))
+                                .await
+                                .unwrap_or(output::visit::Spot::Unknown)
+                        }
+                        None => output::visit::Spot::Unknown,
+                    };
+                    let window_closed = spot == output::visit::Spot::Closed;
+                    let mut came_from = None;
+                    if let (Some(address), output::visit::Spot::Away(back)) = (&target, &spot) {
+                        let field = preedit.as_ref().is_some_and(|p| p.window_seen(address));
+                        if output::visit::arrive(address, preedit.as_ref(), field).await {
+                            tracing::info!("Visiting the take's window to insert its text");
+                            came_from = Some((address.clone(), back.clone()));
+                        }
+                    }
+                    let clipboard_config;
+                    let chain_config = if window_closed {
+                        tracing::info!("The take's window is gone: copying its text instead");
+                        clipboard_config = OutputConfig {
+                            mode: OutputMode::Clipboard,
+                            ..output_config.clone()
+                        };
+                        &clipboard_config
+                    } else {
+                        long_config.as_ref().unwrap_or(&output_config)
+                    };
                     #[cfg(test)]
                     let mut output_chain = match self.history_test_output_chain.take() {
                         Some(chain) => chain,
@@ -8137,10 +8181,13 @@ impl Daemon {
                     };
                     #[cfg(not(test))]
                     let mut output_chain = output::create_output_chain(chain_config);
-                    if let Some(preedit) = preedit {
+                    if let Some(preedit) = preedit.filter(|_| !window_closed) {
                         output_chain.insert(
                             0,
-                            Box::new(output::preedit::PreeditOutput::new(preedit, &output_config)),
+                            Box::new(
+                                output::preedit::PreeditOutput::new(preedit, &output_config)
+                                    .into_window(target.clone()),
+                            ),
                         );
                     }
 
@@ -8164,16 +8211,42 @@ impl Daemon {
                         ),
                     };
 
-                    let (report, delivery) = output::take::DELIVERY_TAKE
+                    let (mut report, mut delivery) = output::take::DELIVERY_TAKE
                         .scope(
-                            self.take.clone(),
+                            self.take.clone().filter(|_| !window_closed),
                             output::output_with_fallback_report(
                                 &output_chain,
                                 &final_text,
-                                output_options,
+                                output_options.clone(),
                             ),
                         )
                         .await;
+                    // You moved the focus on during the visit, before the
+                    // text went in: once more, then it is kept for you.
+                    if let (Some((address, _)), Err(crate::error::OutputError::TargetChanged)) =
+                        (&came_from, &delivery)
+                    {
+                        let field = self
+                            .preedit
+                            .as_ref()
+                            .is_some_and(|p| p.window_seen(address));
+                        if output::visit::arrive(address, self.preedit.as_ref(), field).await {
+                            tracing::info!("Focus moved during the visit; visiting once more");
+                            (report, delivery) = output::take::DELIVERY_TAKE
+                                .scope(
+                                    self.take.clone(),
+                                    output::output_with_fallback_report(
+                                        &output_chain,
+                                        &final_text,
+                                        output_options,
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                    if let Some((address, back)) = &came_from {
+                        output::visit::leave(address, back).await;
+                    }
                     {
                         use crate::history::{Outcome, OutputInfo};
                         let mode = format!("{:?}", output_config.mode).to_lowercase();
@@ -8223,7 +8296,12 @@ impl Daemon {
                         }
                     } else {
                         write_output_done(final_text.chars().count());
-                        if self.take.is_some()
+                        if window_closed {
+                            self.publish_osd_outcome(
+                                osd::session::OutcomeKind::WindowClosed,
+                                final_text.chars().count(),
+                            );
+                        } else if self.take.is_some()
                             && delivery
                                 .as_ref()
                                 .is_ok_and(|d| d.driver.starts_with("clipboard"))
@@ -9355,6 +9433,11 @@ impl Daemon {
                     if state.is_idle() {
                         if external { take_queue::apply_start_options(); }
                         self.take = TakeIdentity::capture(&Config::runtime_dir());
+                        if self.config.output.take_window {
+                            if let Some(take) = &self.take {
+                                take.mark_take_window();
+                            }
+                        }
                         // Read model override from file (set by `voxtype record start --model X`)
                         let model_override = model_override.or_else(read_model_override);
                         if let Some(name) = profile_override { write_profile_override(&name); }
@@ -13241,7 +13324,10 @@ while True:
         use output::preedit::{Ack, Backend, Driver, PreeditHandle, Shared};
         let shared = Arc::new(Shared::default());
         let driver = Arc::new(std::sync::Mutex::new((
-            Driver::new(shared.clone()),
+            Driver::with_place(
+                shared.clone(),
+                Arc::new(|| crate::output::preedit::state::Owner::Unknown),
+            ),
             PreeditLog::default(),
         )));
         let d = driver.clone();

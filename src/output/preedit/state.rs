@@ -59,8 +59,32 @@ pub enum CommitOutcome {
     Unavailable,
 }
 
+/// Live words a field was showing when it lost us, and its text before them.
+#[derive(Debug, Clone)]
+struct Lost {
+    owner: Owner,
+    words: String,
+    base: Option<String>,
+}
+
+/// Which window an activating field belongs to, as the compositor says at
+/// that moment: a window by its address (empty: none has focus), a shell
+/// panel holding the keyboard, or unknown (a compositor that does not say).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Owner {
+    #[default]
+    Unknown,
+    Window(String),
+    Panel,
+}
+
 #[derive(Debug, Default)]
 pub struct Ime {
+    /// The window the take belongs to; `None` follows the focus.
+    target: Option<String>,
+    pending_owner: Option<Owner>,
+    /// The window of the field that activated us last.
+    owner: Owner,
     pending_active: Option<bool>,
     pending_hidden: Option<bool>,
     active: bool,
@@ -79,9 +103,10 @@ pub struct Ime {
     /// Surrounding text leaves the preedit out, so `base` + preedit reported
     /// as the text before the cursor means the field made it typed text.
     base: Option<String>,
-    /// The preedit a field was showing when it lost us. Chromium keeps it as
-    /// typed text (on blur, a click or a page shortcut).
-    lost: String,
+    /// The preedit each window's field was showing when it lost us, newest
+    /// last. Chromium keeps it as typed text (on blur, a click or a page
+    /// shortcut); it is removed in that window's field only.
+    lost: Vec<Lost>,
     /// Reactivated with `lost` pending and no field text yet: nothing is
     /// shown until the field reports what it kept.
     awaiting_field: bool,
@@ -128,9 +153,85 @@ impl Ime {
         Self::default()
     }
 
-    /// A new take starts on this binding: its first text joins the field's.
-    pub fn begin_take(&mut self) {
+    /// A new take starts on this binding: its first text joins the field's,
+    /// and its words show only in `target`'s fields (any field when `None`).
+    pub fn begin_take(&mut self, target: Option<String>) {
         self.take_committed = false;
+        self.target = target;
+    }
+
+    /// An activation waits for its `done`: the window it belongs to must be
+    /// given ([`place`](Self::place)) before that `done` is applied.
+    pub fn activating(&self) -> bool {
+        self.pending_active == Some(true)
+    }
+
+    /// The window of the field that is activating us.
+    pub fn place(&mut self, owner: Owner) {
+        self.pending_owner = Some(owner);
+    }
+
+    /// Whether the field that has us belongs to the take's window. Unknown
+    /// owners count as the target: a compositor that never says keeps the
+    /// old behaviour of following the focus.
+    fn here(&self) -> bool {
+        match (&self.target, &self.owner) {
+            (None, _) | (_, Owner::Unknown) => true,
+            (Some(target), Owner::Window(window)) => target == window,
+            (Some(_), Owner::Panel) => false,
+        }
+    }
+
+    /// The words the field that has us was left holding, if any. An unknown
+    /// owner on either side is the old single-field behaviour: the newest.
+    fn lost_here(&self) -> Option<usize> {
+        let unknown = matches!(self.owner, Owner::Unknown);
+        self.lost
+            .iter()
+            .rposition(|l| unknown || matches!(l.owner, Owner::Unknown) || l.owner == self.owner)
+    }
+
+    /// The window of the field that activated us last.
+    pub fn owner(&self) -> Option<&Owner> {
+        Some(&self.owner)
+    }
+
+    /// A field of the take's window is focused and listening to us.
+    pub fn on_target(&self) -> bool {
+        self.active() && self.here()
+    }
+
+    /// Live words a field may have kept as typed text when it lost us, not
+    /// yet removed: the binding must stay to remove them when it comes back.
+    pub fn lost_pending(&self) -> bool {
+        !self.lost.is_empty()
+    }
+
+    /// The take's field has us and nothing about it is still to be learned:
+    /// words it kept are removed, a commit lands now.
+    pub fn ready(&self) -> bool {
+        self.on_target() && self.settled()
+    }
+
+    /// The field that has us answered what it kept: a commit lands now.
+    fn settled(&self) -> bool {
+        self.active() && !self.awaiting_field && self.lost_here().is_none()
+    }
+
+    /// The window whose field has us and is ready for a commit, if any.
+    pub fn ready_owner(&self) -> Option<&Owner> {
+        self.settled().then_some(&self.owner)
+    }
+
+    fn owns(&self, window: Option<&str>) -> bool {
+        match window {
+            None => self.here(),
+            Some(w) => match &self.owner {
+                Owner::Unknown => true,
+                Owner::Window(o) => o == w,
+                Owner::Panel => false,
+            },
+        }
     }
 
     /// The field's text before the cursor, without our preedit.
@@ -161,7 +262,7 @@ impl Ime {
     }
 
     pub fn sensitive(&self) -> bool {
-        self.active() && self.hidden
+        self.on_target() && self.hidden
     }
 
     pub fn unavailable(&self) -> bool {
@@ -195,6 +296,8 @@ impl Ime {
                     // A (re)activation starts the field with no preedit: it
                     // is a fresh focus, maybe a different field.
                     self.lose_shown();
+                    let owner = self.pending_owner.take().unwrap_or_default();
+                    self.owner = if active { owner } else { Owner::Unknown };
                     if self.pending_surrounding.is_none() {
                         self.surrounding = None;
                     }
@@ -215,9 +318,10 @@ impl Ime {
                 // Chromium reports the field's text only after our next
                 // commit: ask with an empty one before showing anything.
                 if reactivated
-                    && !self.lost.is_empty()
-                    && self.base.is_some()
-                    && self.field().is_none()
+                    && self
+                        .lost_here()
+                        .is_some_and(|i| self.lost[i].base.is_some())
+                    && self.raw_field().is_none()
                 {
                     self.awaiting_field = true;
                     return vec![Request::Commit(self.serial)];
@@ -237,6 +341,14 @@ impl Ime {
     /// The focused field's text before and after the cursor, when a field
     /// whose text may be read is focused (never a password field).
     pub fn field(&self) -> Option<(&str, &str)> {
+        if !self.here() {
+            return None;
+        }
+        self.raw_field()
+    }
+
+    /// [`field`](Self::field) for any window's field.
+    fn raw_field(&self) -> Option<(&str, &str)> {
         if !self.active() || self.hidden {
             return None;
         }
@@ -283,7 +395,7 @@ impl Ime {
     /// one (Chromium flushes surrounding text when it receives a `done`).
     /// Nothing while a preedit is shown: its own commits do the asking.
     pub fn ask_field(&self) -> Vec<Request> {
-        if self.active() && !self.hidden && self.shown.is_empty() && !self.awaiting_field {
+        if self.on_target() && !self.hidden && self.shown.is_empty() && !self.awaiting_field {
             vec![Request::Commit(self.serial)]
         } else {
             Vec::new()
@@ -295,13 +407,18 @@ impl Ime {
         self.text.clear();
         self.tail_start = 0;
         self.warn_if_kept();
-        self.lost.clear();
         self.sync()
     }
 
     fn lose_shown(&mut self) {
         if !self.shown.is_empty() {
-            self.lost = std::mem::take(&mut self.shown);
+            let owner = self.owner.clone();
+            self.lost.retain(|l| l.owner != owner);
+            self.lost.push(Lost {
+                owner,
+                words: std::mem::take(&mut self.shown),
+                base: self.base.take(),
+            });
         }
     }
 
@@ -320,39 +437,63 @@ impl Ime {
         if !self.active() || self.hidden {
             return None;
         }
-        let before = self.field()?.0.to_string();
-        let lost = !self.lost.is_empty();
-        let candidate = if lost { &self.lost } else { &self.shown };
+        let lost = self.lost_here();
+        // Another window's field with nothing of ours: its text is none of
+        // the take's business. What was lost elsewhere stays to be removed
+        // there.
+        if lost.is_none() && !self.here() {
+            return None;
+        }
+        let before = self.raw_field()?.0.to_string();
+        let (candidate, base) = match lost {
+            Some(i) => (self.lost[i].words.as_str(), self.lost[i].base.as_deref()),
+            None => (self.shown.as_str(), self.base.as_deref()),
+        };
         let kept = !candidate.is_empty()
-            && self.base.as_deref().is_some_and(|base| {
+            && base.is_some_and(|base| {
                 before.len() == base.len() + candidate.len()
                     && before.starts_with(base)
-                    && before.ends_with(candidate.as_str())
+                    && before.ends_with(candidate)
             });
         if kept {
             tracing::info!(
                 "Dictation preedit: the field kept the live text as typed text; removing it"
             );
             let len = candidate.len() as u32;
-            self.lost.clear();
+            if let Some(i) = lost {
+                let gone = self.lost.remove(i);
+                if self.here() {
+                    self.base = gone.base;
+                }
+            }
             // The field has no preedit of ours now: show it again.
             self.shown.clear();
             return Some(len);
         }
-        if lost {
-            // Dropped, or another field: it starts over from here.
-            self.lost.clear();
-            self.base = Some(before);
+        if let Some(i) = lost {
+            // Dropped, or another field of the same window: it starts over
+            // from here.
+            self.lost.remove(i);
+            if self.here() {
+                self.base = Some(before);
+            }
         }
         None
     }
 
     /// Replace the preedit with `text`, committed into the field.
     pub fn commit(&mut self, text: &str) -> (CommitOutcome, Vec<Request>) {
+        self.commit_to(text, None)
+    }
+
+    /// [`commit`](Self::commit) into a field of `window` only (an earlier
+    /// take's window, while this binding is already the next take's);
+    /// `None`: the take's own window.
+    pub fn commit_to(&mut self, text: &str, window: Option<&str>) -> (CommitOutcome, Vec<Request>) {
         if self.unavailable {
             return (CommitOutcome::Unavailable, Vec::new());
         }
-        if !self.active {
+        if !self.active || !self.owns(window) {
             self.text.clear();
             self.warn_if_kept();
             return (CommitOutcome::NotActive, Vec::new());
@@ -378,13 +519,15 @@ impl Ime {
         self.text.clear();
         self.tail_start = 0;
         self.shown.clear();
-        self.lost.clear();
+        if let Some(i) = self.lost_here() {
+            self.lost.remove(i);
+        }
         self.base = None;
         (CommitOutcome::Committed, requests)
     }
 
     fn sync(&mut self) -> Vec<Request> {
-        if !self.active() || self.awaiting_field {
+        if !self.on_target() || self.awaiting_field {
             return Vec::new();
         }
         let want = if self.hidden { "" } else { self.text.as_str() };
@@ -638,7 +781,7 @@ mod tests {
             second.contains(&Request::CommitString("ld".into())),
             "{second:?}"
         );
-        ime.begin_take();
+        ime.begin_take(None);
         let (_, next) = ime.commit("Next.");
         assert!(
             next.contains(&Request::CommitString(" Next.".into())),
@@ -889,5 +1032,178 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    fn activated_in(ime: &mut Ime, owner: &str) -> Vec<Request> {
+        ime.on_event(Event::Activate);
+        ime.place(if owner == "panel" {
+            Owner::Panel
+        } else {
+            Owner::Window(owner.into())
+        });
+        ime.on_event(Event::Done)
+    }
+
+    fn leave(ime: &mut Ime) {
+        ime.on_event(Event::Deactivate);
+        ime.on_event(Event::Done);
+    }
+
+    #[test]
+    fn another_windows_field_never_shows_or_takes_the_takes_words() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activated_in(&mut ime, "0xa");
+        assert_eq!(ime.set("hello"), preedit("hello", 1));
+        leave(&mut ime);
+        assert!(activated_in(&mut ime, "0xb").is_empty());
+        assert!(ime.set("hello there").is_empty());
+        assert!(!ime.on_target());
+        assert!(ime.field().is_none(), "another window's text was read");
+        assert_eq!(
+            ime.commit("Hello there."),
+            (CommitOutcome::NotActive, Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_panel_field_is_never_the_takes() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        ime.set("hello");
+        assert!(activated_in(&mut ime, "panel").is_empty());
+        assert!(!ime.sensitive());
+    }
+
+    #[test]
+    fn words_kept_in_the_takes_field_are_removed_only_there() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Surrounding {
+            text: "Hi ".into(),
+            cursor: 3,
+        });
+        ime.on_event(Event::Done);
+        ime.set("hello");
+        leave(&mut ime);
+        assert!(ime.lost_pending());
+        // Another window whose field reads exactly like the kept text.
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xb".into()));
+        ime.on_event(Event::Surrounding {
+            text: "Hi hello".into(),
+            cursor: 8,
+        });
+        let other = ime.on_event(Event::Done);
+        assert!(
+            !other.iter().any(|r| matches!(r, Request::DeleteBefore(_))),
+            "deleted text in another window: {other:?}"
+        );
+        assert!(ime.lost_pending());
+        leave(&mut ime);
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Surrounding {
+            text: "Hi hello".into(),
+            cursor: 8,
+        });
+        let back = ime.on_event(Event::Done);
+        assert_eq!(back[0], Request::DeleteBefore(5));
+        assert!(!ime.lost_pending());
+        assert!(ime.ready());
+    }
+
+    #[test]
+    fn words_kept_by_the_last_take_are_removed_when_its_window_comes_back() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Surrounding {
+            text: String::new(),
+            cursor: 0,
+        });
+        ime.on_event(Event::Done);
+        ime.set("hello");
+        leave(&mut ime);
+        ime.clear();
+        ime.begin_take(Some("0xb".into()));
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Surrounding {
+            text: "hello".into(),
+            cursor: 5,
+        });
+        let back = ime.on_event(Event::Done);
+        assert_eq!(back.first(), Some(&Request::DeleteBefore(5)));
+    }
+
+    #[test]
+    fn a_field_still_owing_its_text_is_not_ready() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activated_in(&mut ime, "0xa");
+        ime.on_event(Event::Surrounding {
+            text: String::new(),
+            cursor: 0,
+        });
+        ime.on_event(Event::Done);
+        ime.set("hello");
+        leave(&mut ime);
+        // Chromium: no text until it is asked with a commit.
+        activated_in(&mut ime, "0xa");
+        assert!(!ime.ready(), "ready before the kept words were looked at");
+        ime.on_event(Event::Surrounding {
+            text: "hello".into(),
+            cursor: 5,
+        });
+        ime.on_event(Event::Done);
+        assert!(ime.ready());
+    }
+
+    fn activate_with(ime: &mut Ime, owner: &str, text: &str) -> Vec<Request> {
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window(owner.into()));
+        ime.on_event(Event::Surrounding {
+            text: text.into(),
+            cursor: text.len() as u32,
+        });
+        ime.on_event(Event::Done)
+    }
+
+    #[test]
+    fn two_takes_in_two_windows_each_keep_their_own_kept_words() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set("first");
+        leave(&mut ime);
+        ime.clear();
+        // Take 2 in window B, while take 1's text is still on its way.
+        ime.begin_take(Some("0xb".into()));
+        activate_with(&mut ime, "0xb", "");
+        assert_eq!(ime.set("second"), preedit("second", ime.serial));
+        leave(&mut ime);
+        // Take 1's visit to A: A kept "first"; B kept "second".
+        let in_a = activate_with(&mut ime, "0xa", "first");
+        assert_eq!(in_a.first(), Some(&Request::DeleteBefore(5)));
+        assert_eq!(ime.ready_owner(), Some(&Owner::Window("0xa".into())));
+        assert_eq!(
+            ime.commit("First."),
+            (CommitOutcome::NotActive, Vec::new()),
+            "take 2's commit went into A"
+        );
+        let (outcome, requests) = ime.commit_to("First.", Some("0xa"));
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert!(requests.contains(&Request::CommitString("First.".into())));
+        leave(&mut ime);
+        // Back in B: its kept words go, take 2's words show again.
+        ime.set("second take");
+        let in_b = activate_with(&mut ime, "0xb", "second");
+        assert_eq!(in_b.first(), Some(&Request::DeleteBefore(6)));
+        assert!(in_b.contains(&Request::Preedit("second take".into())));
+        assert!(!ime.lost_pending());
     }
 }

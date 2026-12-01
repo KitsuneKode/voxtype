@@ -20,7 +20,7 @@ mod wayland;
 
 pub use state::CommitOutcome;
 
-use state::{Event, Ime, Request};
+use state::{Event, Ime, Owner, Request};
 
 use super::TextOutput;
 use crate::error::OutputError;
@@ -42,15 +42,29 @@ fn field_path() -> std::path::PathBuf {
 /// focus leaving the field or the next take ends it sooner.
 pub const LINGER: Duration = Duration::from_secs(120);
 
+/// What a take's binding is for.
+#[derive(Default)]
+pub struct TakeStart {
+    pub preview: Option<super::preview::TakePreview>,
+    /// The window the take belongs to (a Hyprland address): its words show
+    /// only in that window's fields. `None` follows the focus.
+    pub target: Option<String>,
+    /// The take's id, for the live record.
+    pub take: Option<String>,
+    /// The take shows its words as preedit; false only reads the field.
+    pub shows: bool,
+}
+
 /// A command for the backend thread.
 pub enum Cmd {
     /// Bind the input method for a take.
-    Begin(Option<super::preview::TakePreview>),
+    Begin(TakeStart),
     Set(String),
     /// Remove the preedit; the ack fires once the compositor has it.
     Clear(Option<oneshot::Sender<()>>),
     /// Commit text in place of the preedit; replies after the compositor has it.
-    Commit(String, oneshot::Sender<CommitOutcome>),
+    /// … into a field of this window only, when one is named.
+    Commit(String, Option<String>, oneshot::Sender<CommitOutcome>),
     /// Clear the preedit; the binding stays on the field for [`LINGER`].
     End,
     /// Clear the preedit and release the input method now (a cancelled take).
@@ -84,8 +98,19 @@ impl Backend {
 /// State the backend thread publishes for the daemon to read without a round trip.
 #[derive(Default)]
 pub struct Shared {
-    /// A text-input-v3 field is focused and has activated the input method.
+    /// A text-input-v3 field of the take's window is focused and has
+    /// activated the input method.
     pub active: AtomicBool,
+    /// That field is ready for a commit: words it kept are removed.
+    pub ready: AtomicBool,
+    /// A field of the take's window took the input method during this take.
+    pub target_seen: AtomicBool,
+    /// The window whose field has the input method and is ready for a commit.
+    pub ready_owner: Mutex<Option<Owner>>,
+    /// Windows whose fields took the input method lately (newest last).
+    pub windows_seen: Mutex<Vec<String>>,
+    /// Signalled whenever the two above may have changed.
+    pub changed: tokio::sync::Notify,
     /// The backend thread is running.
     pub alive: AtomicBool,
 }
@@ -150,6 +175,15 @@ impl PreeditHandle {
     }
 
     pub fn begin_with_preview(&self, preview: Option<super::preview::TakePreview>) {
+        self.begin_take(TakeStart {
+            preview,
+            shows: true,
+            ..TakeStart::default()
+        });
+    }
+
+    /// Bind the input method for a take that belongs to `start.target`.
+    pub fn begin_take(&self, start: TakeStart) {
         if self.inner.disabled.load(Ordering::Relaxed) {
             return;
         }
@@ -170,7 +204,7 @@ impl PreeditHandle {
             }
         }
         if let Some(b) = backend.as_ref() {
-            b.send(Cmd::Begin(preview));
+            b.send(Cmd::Begin(start));
         }
     }
 
@@ -194,7 +228,17 @@ impl PreeditHandle {
     /// Replace the preedit with `text`, inserted into the focused field.
     pub async fn commit(&self, text: &str) -> CommitOutcome {
         let (tx, rx) = oneshot::channel();
-        if !self.send(Cmd::Commit(text.to_string(), tx)) {
+        if !self.send(Cmd::Commit(text.to_string(), None, tx)) {
+            return CommitOutcome::Unavailable;
+        }
+        rx.await.unwrap_or(CommitOutcome::Unavailable)
+    }
+
+    /// Commit `text` into a field of `window` only: an earlier take's window,
+    /// while this binding already serves the next take.
+    pub async fn commit_to(&self, text: &str, window: &str) -> CommitOutcome {
+        let (tx, rx) = oneshot::channel();
+        if !self.send(Cmd::Commit(text.to_string(), Some(window.to_string()), tx)) {
             return CommitOutcome::Unavailable;
         }
         rx.await.unwrap_or(CommitOutcome::Unavailable)
@@ -224,6 +268,71 @@ impl PreeditHandle {
         if self.send(Cmd::Flush(tx)) {
             let _ = rx.await;
         }
+    }
+
+    /// Wait until a field of the take's window has the input method and is
+    /// ready for a commit, at most `limit`. Woken by the backend's own
+    /// state changes, never by polling.
+    pub async fn wait_ready(&self, limit: Duration) -> bool {
+        self.wait_ready_in(None, limit).await
+    }
+
+    /// [`wait_ready`](Self::wait_ready) for a field of `window` (any take's).
+    pub async fn wait_ready_in(&self, window: Option<&str>, limit: Duration) -> bool {
+        let shared = {
+            let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+            match backend.as_ref() {
+                Some(b) => b.shared.clone(),
+                None => return false,
+            }
+        };
+        let wait = async {
+            loop {
+                let changed = shared.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let ready = match window {
+                    None => shared.ready.load(Ordering::Acquire),
+                    Some(w) => {
+                        matches!(
+                            &*shared.ready_owner.lock().unwrap_or_else(|e| e.into_inner()),
+                            Some(Owner::Window(o)) if o == w
+                        ) || matches!(
+                            &*shared.ready_owner.lock().unwrap_or_else(|e| e.into_inner()),
+                            Some(Owner::Unknown)
+                        )
+                    }
+                };
+                if ready {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(limit, wait).await.is_ok()
+    }
+
+    /// Whether a field of the take's window took the input method during
+    /// this take (a terminal never does).
+    pub fn target_seen(&self) -> bool {
+        let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend
+            .as_ref()
+            .is_some_and(|b| b.shared.target_seen.load(Ordering::Acquire))
+    }
+
+    /// Whether a field of `window` took the input method lately (a terminal
+    /// never does): a visit there waits for its field.
+    pub fn window_seen(&self, window: &str) -> bool {
+        let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend.as_ref().is_some_and(|b| {
+            b.shared
+                .windows_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|w| w == window)
+        })
     }
 
     /// Whether the focused field currently listens to the input method.
@@ -263,6 +372,11 @@ pub trait Sink {
 pub struct Driver {
     preview: Option<super::preview::TakePreview>,
     ime: Option<Ime>,
+    /// Who holds the keyboard, asked when a field activates us.
+    place: Arc<dyn Fn() -> Owner + Send + Sync>,
+    /// The take running now, if any.
+    live: Option<TakeStart>,
+    record: Option<LiveRecord>,
     shared: Arc<Shared>,
     /// Set while bound after a take ended (no preedit, field reading only).
     linger_until: Option<Instant>,
@@ -279,9 +393,17 @@ const FIELD_ASK: Duration = Duration::from_millis(500);
 
 impl Driver {
     pub fn new(shared: Arc<Shared>) -> Self {
+        Self::with_place(shared, Arc::new(crate::output::hypr_ipc::focused_owner))
+    }
+
+    /// A driver that asks `place` who holds the keyboard.
+    pub fn with_place(shared: Arc<Shared>, place: Arc<dyn Fn() -> Owner + Send + Sync>) -> Self {
         Self {
             preview: None,
             ime: None,
+            place,
+            live: None,
+            record: None,
             shared,
             linger_until: None,
             field: None,
@@ -335,25 +457,35 @@ impl Driver {
         }
     }
 
+    /// Publish the take's live record to `dir` (the runtime directory).
+    pub fn publish_to(&mut self, dir: std::path::PathBuf) {
+        self.record = Some(LiveRecord::new(dir));
+    }
+
     pub fn command(&mut self, cmd: Cmd, sink: &mut dyn Sink) -> Ack {
         let ack = match cmd {
-            Cmd::Begin(preview) => {
-                self.preview = preview;
+            Cmd::Begin(mut start) => {
+                self.preview = start.preview.take();
                 let lingering = self.linger_until.take().is_some();
                 match self.ime.as_mut() {
-                    // Still on the field the last take went into: keep it.
-                    Some(ime) if lingering && ime.active() => {
-                        ime.begin_take();
+                    // Still on the field the last take went into, or still
+                    // owing a field the words it kept: keep the binding.
+                    Some(ime) if lingering && (ime.active() || ime.lost_pending()) => {
+                        ime.begin_take(start.target.clone());
                         sink.send(ime.clear());
                     }
                     // A take that never ended, or a binding with no field.
                     _ => {
                         self.release(sink);
                         if sink.bind() {
-                            self.ime = Some(Ime::new());
+                            let mut ime = Ime::new();
+                            ime.begin_take(start.target.clone());
+                            self.ime = Some(ime);
                         }
                     }
                 }
+                self.live = Some(start);
+                self.shared.target_seen.store(false, Ordering::Release);
                 Ack::None
             }
             Cmd::Set(text) => {
@@ -368,10 +500,10 @@ impl Driver {
                 }
                 ack.map_or(Ack::None, Ack::Cleared)
             }
-            Cmd::Commit(text, reply) => {
+            Cmd::Commit(text, window, reply) => {
                 let outcome = match self.ime.as_mut() {
                     Some(ime) => {
-                        let (outcome, requests) = ime.commit(&text);
+                        let (outcome, requests) = ime.commit_to(&text, window.as_deref());
                         sink.send(requests);
                         outcome
                     }
@@ -380,9 +512,13 @@ impl Driver {
                 Ack::Committed(reply, outcome)
             }
             Cmd::End => {
+                self.live = None;
                 match self.ime.as_mut() {
-                    // Keep reading the field the text went into.
-                    Some(ime) if ime.active() && self.linger_until.is_none() => {
+                    // Keep reading the field the text went into, or wait for
+                    // the field that kept live words to come back.
+                    Some(ime)
+                        if (ime.active() || ime.lost_pending()) && self.linger_until.is_none() =>
+                    {
                         sink.send(ime.clear());
                         self.linger_until = Some(Instant::now() + LINGER);
                     }
@@ -391,7 +527,16 @@ impl Driver {
                 Ack::None
             }
             Cmd::Release => {
-                self.release(sink);
+                self.live = None;
+                match self.ime.as_mut() {
+                    // A field kept the cancelled take's live words: remove
+                    // them when it comes back, within LINGER.
+                    Some(ime) if ime.lost_pending() => {
+                        sink.send(ime.clear());
+                        self.linger_until = Some(Instant::now() + LINGER);
+                    }
+                    _ => self.release(sink),
+                }
                 Ack::None
             }
             Cmd::Flush(ack) => Ack::Cleared(ack),
@@ -416,6 +561,9 @@ impl Driver {
             other => tracing::debug!(event = ?other, "Input method event"),
         }
         let unavailable = event == Event::Unavailable;
+        if event == Event::Done && ime.activating() {
+            ime.place((self.place)());
+        }
         sink.send(ime.on_event(event));
         if unavailable {
             tracing::warn!(
@@ -424,7 +572,12 @@ impl Driver {
             sink.unbind();
             self.ime = None;
             self.linger_until = None;
-        } else if self.linger_until.is_some() && !self.ime.as_ref().is_some_and(Ime::active) {
+        } else if self.linger_until.is_some()
+            && !self
+                .ime
+                .as_ref()
+                .is_some_and(|ime| ime.active() || ime.lost_pending())
+        {
             // Focus left the field the text went into.
             self.release(sink);
         }
@@ -438,8 +591,44 @@ impl Driver {
     }
 
     fn publish(&mut self) {
-        let active = self.ime.as_ref().is_some_and(Ime::active);
+        let active = self.ime.as_ref().is_some_and(Ime::on_target);
         self.shared.active.store(active, Ordering::Release);
+        if active && self.live.is_some() {
+            self.shared.target_seen.store(true, Ordering::Release);
+        }
+        if let Some(Owner::Window(w)) = self
+            .ime
+            .as_ref()
+            .filter(|i| i.active())
+            .and_then(Ime::owner)
+        {
+            let mut seen = self
+                .shared
+                .windows_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if seen.last() != Some(w) {
+                seen.retain(|x| x != w);
+                seen.push(w.clone());
+                let over = seen.len().saturating_sub(16);
+                seen.drain(..over);
+            }
+        }
+        let ready = self.ime.as_ref().is_some_and(Ime::ready);
+        self.shared.ready.store(ready, Ordering::Release);
+        *self
+            .shared
+            .ready_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            self.ime.as_ref().and_then(Ime::ready_owner).cloned();
+        self.shared.changed.notify_waiters();
+        if let Some(record) = &mut self.record {
+            let in_field = active
+                && self.live.as_ref().is_some_and(|t| t.shows)
+                && !self.ime.as_ref().is_some_and(Ime::sensitive);
+            record.publish(self.live.as_ref(), in_field);
+        }
         if let Some(preview) = &self.preview {
             preview.field_changed(self.ime.as_ref().is_some_and(Ime::sensitive));
         }
@@ -455,6 +644,62 @@ impl Driver {
     }
 }
 
+/// `take_live.json` in the runtime directory: where the running take's words
+/// are, written by this thread alone and on every change, with a sequence
+/// number that only grows (readers drop anything older than what they have).
+/// `live_in_field` stays for readers from before it: present exactly while
+/// the words are in the field.
+pub struct LiveRecord {
+    dir: std::path::PathBuf,
+    last: Option<(Option<String>, Option<String>, &'static str)>,
+}
+
+static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl LiveRecord {
+    pub fn new(dir: std::path::PathBuf) -> Self {
+        Self { dir, last: None }
+    }
+
+    fn publish(&mut self, take: Option<&TakeStart>, in_field: bool) {
+        let words = match take {
+            None => "none",
+            Some(_) if in_field => "field",
+            Some(_) => "pill",
+        };
+        let now = (
+            take.and_then(|t| t.take.clone()),
+            take.and_then(|t| t.target.clone()),
+            words,
+        );
+        if self.last.as_ref() == Some(&now) {
+            return;
+        }
+        let seq = LIVE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let body = serde_json::json!({
+            "take": now.0,
+            "seq": seq,
+            "pid": std::process::id(),
+            "target": now.1,
+            "words": words,
+        });
+        let path = self.dir.join("take_live.json");
+        let staged = self
+            .dir
+            .join(format!(".take_live.json.{}.tmp", std::process::id()));
+        let marker = self.dir.join("live_in_field");
+        if in_field {
+            let _ = std::fs::write(&marker, "1");
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+        if std::fs::write(&staged, format!("{body}\n")).is_ok() {
+            let _ = std::fs::rename(&staged, &path);
+        }
+        self.last = Some(now);
+    }
+}
+
 /// First driver of the final-delivery chain while a preedit is showing:
 /// commits the text through the input method, or clears the preedit and
 /// hands the text to the next driver when the input method cannot express it.
@@ -462,6 +707,7 @@ pub struct PreeditOutput {
     handle: PreeditHandle,
     auto_submit: bool,
     append_text: Option<String>,
+    window: Option<String>,
 }
 
 impl PreeditOutput {
@@ -470,6 +716,20 @@ impl PreeditOutput {
             handle,
             auto_submit: config.auto_submit,
             append_text: config.append_text.clone(),
+            window: None,
+        }
+    }
+
+    /// Commit only into a field of `window`, the take's own.
+    pub fn into_window(mut self, window: Option<String>) -> Self {
+        self.window = window;
+        self
+    }
+
+    async fn commit(&self, text: &str) -> CommitOutcome {
+        match &self.window {
+            Some(w) => self.handle.commit_to(text, w).await,
+            None => self.handle.commit(text).await,
         }
     }
 }
@@ -502,7 +762,7 @@ impl TextOutput for PreeditOutput {
                 "text too long for one input method commit; typing it instead".to_string(),
             ));
         }
-        match self.handle.commit(&full).await {
+        match self.commit(&full).await {
             CommitOutcome::Committed => {}
             outcome => {
                 self.handle.clear_now().await;
@@ -538,7 +798,7 @@ impl TextOutput for PreeditOutput {
         if committable(&full) || cut == 0 || cut == text.len() || cut > state::MAX_STRING_BYTES {
             return self.output(text).await.map(|()| text.len());
         }
-        match self.handle.commit(&text[..cut]).await {
+        match self.commit(&text[..cut]).await {
             CommitOutcome::Committed => Ok(cut),
             outcome => {
                 self.handle.clear_now().await;
@@ -579,6 +839,8 @@ mod tests {
         handle: PreeditHandle,
         driver: Arc<Mutex<(Driver, RecSink)>>,
         spawns: Arc<Mutex<usize>>,
+        /// Who the fake compositor says holds the keyboard.
+        owner: Arc<Mutex<Owner>>,
     }
 
     #[derive(Default)]
@@ -613,8 +875,13 @@ mod tests {
     impl Fake {
         fn new(protocol: bool, bindable: bool) -> Self {
             let shared = Arc::new(Shared::default());
+            let owner = Arc::new(Mutex::new(Owner::Unknown));
+            let asked = owner.clone();
             let driver = Arc::new(Mutex::new((
-                Driver::new(shared.clone()),
+                Driver::with_place(
+                    shared.clone(),
+                    Arc::new(move || asked.lock().unwrap().clone()),
+                ),
                 RecSink {
                     bindable,
                     ..RecSink::default()
@@ -652,7 +919,27 @@ mod tests {
                 handle,
                 driver,
                 spawns,
+                owner,
             }
+        }
+
+        /// A field of `window` takes the keyboard.
+        fn focus_in(&self, window: &str) {
+            *self.owner.lock().unwrap() = if window == "panel" {
+                Owner::Panel
+            } else {
+                Owner::Window(window.to_string())
+            };
+            self.focus();
+        }
+
+        fn begin_for(&self, target: &str) {
+            self.handle.begin_take(TakeStart {
+                target: Some(target.to_string()),
+                take: Some("7".to_string()),
+                shows: true,
+                ..TakeStart::default()
+            });
         }
 
         fn event(&self, event: Event) {
@@ -1158,5 +1445,156 @@ mod tests {
         assert!(crate::output::is_keystroke_method(out.name()));
         let out = PreeditOutput::new(fake.handle.clone(), &Default::default());
         assert!(!crate::output::is_keystroke_method(out.name()));
+    }
+
+    #[tokio::test]
+    async fn words_never_show_in_another_windows_field_and_return_with_you() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        fake.focus_in("0xa");
+        fake.handle.set("hello");
+        fake.settle().await;
+        assert!(fake.handle.text_input_active());
+        fake.unfocus();
+        fake.focus_in("0xb");
+        fake.handle.set("hello there");
+        fake.settle().await;
+        assert!(
+            !fake.handle.text_input_active(),
+            "another window counts as the take's"
+        );
+        let away = fake.log();
+        assert!(
+            !away.iter().any(|l| l == "preedit:hello there"),
+            "the words followed the focus into another window: {away:?}"
+        );
+        fake.unfocus();
+        fake.focus_in("0xa");
+        fake.settle().await;
+        assert!(fake.handle.text_input_active());
+        assert!(fake.log().iter().any(|l| l == "preedit:hello there"));
+    }
+
+    #[tokio::test]
+    async fn a_launcher_holding_the_keys_gets_no_words_and_no_commit() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        fake.focus_in("0xa");
+        fake.handle.set("hello");
+        fake.settle().await;
+        fake.unfocus();
+        fake.focus_in("panel");
+        fake.log();
+        assert_eq!(fake.handle.commit("Hello.").await, CommitOutcome::NotActive);
+        let log = fake.log();
+        assert!(
+            !log.iter()
+                .any(|l| l.starts_with("commit_string") || l == "preedit:hello"),
+            "the launcher got the take's words: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_field_is_ready_only_once_it_is_the_takes_and_waiting_ends_on_it() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        fake.focus_in("0xb");
+        fake.settle().await;
+        assert!(!fake.handle.wait_ready(Duration::from_millis(30)).await);
+        let handle = fake.handle.clone();
+        let waiting = tokio::spawn(async move { handle.wait_ready(Duration::from_secs(5)).await });
+        tokio::task::yield_now().await;
+        fake.unfocus();
+        fake.focus_in("0xa");
+        assert!(
+            waiting.await.unwrap(),
+            "the wait did not end on the field's activation"
+        );
+        assert!(fake.handle.target_seen());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_take_whose_words_were_kept_waits_to_remove_them() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        {
+            let mut guard = fake.driver.lock().unwrap();
+            let (driver, sink) = &mut *guard;
+            *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+            driver.event(Event::Activate, sink);
+            driver.event(
+                Event::Surrounding {
+                    text: String::new(),
+                    cursor: 0,
+                },
+                sink,
+            );
+            driver.event(Event::Done, sink);
+        }
+        fake.handle.set("hello");
+        fake.settle().await;
+        fake.unfocus();
+        fake.handle.release();
+        fake.settle().await;
+        assert!(
+            !fake.log().iter().any(|l| l == "unbind"),
+            "the binding let go while a field may still hold the take's words"
+        );
+        {
+            let mut guard = fake.driver.lock().unwrap();
+            let (driver, sink) = &mut *guard;
+            *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+            driver.event(Event::Activate, sink);
+            driver.event(
+                Event::Surrounding {
+                    text: "hello".into(),
+                    cursor: 5,
+                },
+                sink,
+            );
+            driver.event(Event::Done, sink);
+        }
+        assert!(fake.log().iter().any(|l| l == "delete_before:5"));
+    }
+
+    #[test]
+    fn the_live_record_says_where_the_words_are_with_a_growing_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = LiveRecord::new(dir.path().to_path_buf());
+        let take = TakeStart {
+            target: Some("0xa".into()),
+            take: Some("9".into()),
+            shows: true,
+            ..TakeStart::default()
+        };
+        let read = || -> serde_json::Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("take_live.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        record.publish(Some(&take), true);
+        let first = read();
+        assert_eq!(first["words"], "field");
+        assert_eq!(first["take"], "9");
+        assert_eq!(first["target"], "0xa");
+        assert!(dir.path().join("live_in_field").exists());
+        record.publish(Some(&take), true);
+        assert_eq!(
+            read()["seq"],
+            first["seq"],
+            "an unchanged record was rewritten"
+        );
+        record.publish(Some(&take), false);
+        let second = read();
+        assert_eq!(second["words"], "pill");
+        assert!(second["seq"].as_u64() > first["seq"].as_u64());
+        assert!(!dir.path().join("live_in_field").exists());
+        record.publish(None, false);
+        assert_eq!(read()["words"], "none");
     }
 }

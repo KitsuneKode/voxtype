@@ -1355,6 +1355,15 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Bind the Wayland input method during a take only to read the focused field's text (field_text.json), never showing or committing anything in it. Text is delivered by the normal output chain.",
     ),
     spec(
+        "output.take_window",
+        "output",
+        "take_window",
+        KeyType::Bool,
+        "Output",
+        "Text goes to the take's window",
+        "On Hyprland, a take's live preedit shows only in the window it started in, and its text is inserted there even when focus moved: that window is focused, the text inserted and focus given back. A window closed by then gets nothing; the text is copied instead.",
+    ),
+    spec(
         "output.post_process.command",
         "output.post_process",
         "command",
@@ -3801,6 +3810,7 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "output.streaming_preview_file" => opt_str(cfg.output.streaming_preview_file.as_ref()),
         "output.preedit" => json!(cfg.output.preedit),
         "output.read_field" => json!(cfg.output.read_field),
+        "output.take_window" => json!(cfg.output.take_window),
         "output.post_process_enabled" => json!(cfg.output.post_process_enabled),
         "output.post_process.command" => match &cfg.output.post_process {
             Some(p) => json!(p.command),

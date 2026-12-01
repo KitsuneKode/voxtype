@@ -430,5 +430,9 @@ name = "preedit_probe"
 required-features = ["preedit"]
 
 [[example]]
+name = "take_probe"
+required-features = ["preedit"]
+
+[[example]]
 name = "preedit_replay"
 required-features = ["preedit"]

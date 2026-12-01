@@ -66,6 +66,8 @@ pub enum OutcomeKind {
     Recovered,
     Failed,
     PrivateNotInserted,
+    /// The take's window closed before its text was ready: copied instead.
+    WindowClosed,
 }
 
 impl OutcomeKind {

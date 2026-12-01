@@ -248,6 +248,13 @@ pub struct OutputConfig {
     /// `preedit` reads the field too, so this only matters without it.
     #[serde(default)]
     pub read_field: bool,
+
+    /// A take's text goes to the window the take started in (its target), on
+    /// Hyprland: live preedit shows only in that window's field, and when focus
+    /// is elsewhere at the end the text is inserted there and focus comes back.
+    /// A window closed by then gets nothing: the text is copied instead.
+    #[serde(default)]
+    pub take_window: bool,
 }
 
 impl OutputConfig {
@@ -304,6 +311,7 @@ impl Default for OutputConfig {
             streaming_preview_file: None,
             preedit: false,
             read_field: false,
+            take_window: false,
         }
     }
 }
