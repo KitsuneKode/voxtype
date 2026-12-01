@@ -439,7 +439,26 @@ impl Config {
 
     /// Get the runtime directory for ephemeral files (state, sockets)
     pub fn runtime_dir() -> PathBuf {
+        #[cfg(test)]
+        return Self::test_runtime_dir(std::env::var("XDG_RUNTIME_DIR").ok());
+        #[cfg(not(test))]
         Self::runtime_dir_from(std::env::var("XDG_RUNTIME_DIR").ok())
+    }
+
+    /// Unit tests never write the live session's runtime folder: a test that
+    /// failed a model load left `model_unavailable` there, and the running
+    /// daemon's status said "the model failed to load". A test that points
+    /// XDG_RUNTIME_DIR at its own temp folder keeps it.
+    #[cfg(test)]
+    fn test_runtime_dir(xdg_runtime_dir: Option<String>) -> PathBuf {
+        static OWN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let temp = std::env::temp_dir();
+        match xdg_runtime_dir.map(PathBuf::from) {
+            Some(dir) if dir.starts_with(&temp) && dir != temp => dir.join("voxtype"),
+            _ => OWN
+                .get_or_init(|| temp.join(format!("voxtype-test-{}", std::process::id())))
+                .join("voxtype"),
+        }
     }
 
     /// Use XDG_RUNTIME_DIR if available, otherwise fall back to
