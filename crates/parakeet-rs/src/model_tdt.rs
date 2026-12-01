@@ -43,15 +43,9 @@ impl ParakeetTDTModel {
 
         let config = TDTModelConfig::new(vocab_size);
 
-        // Load encoder
-        let builder = Session::builder()?;
-        let mut builder = exec_config.apply_to_session_builder(builder)?;
-        let encoder = builder.commit_from_file(&encoder_path)?;
-
-        // Load decoder_joint
-        let builder = Session::builder()?;
-        let mut builder = exec_config.apply_to_session_builder(builder)?;
-        let decoder_joint = builder.commit_from_file(&decoder_joint_path)?;
+        // Load encoder and decoder_joint
+        let encoder = exec_config.commit_session_from_file(&encoder_path)?;
+        let decoder_joint = exec_config.commit_session_from_file(&decoder_joint_path)?;
 
         Ok(Self {
             encoder,

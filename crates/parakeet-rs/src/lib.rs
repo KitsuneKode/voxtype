@@ -49,6 +49,7 @@ mod decoder;
 mod decoder_tdt;
 mod error;
 mod execution;
+mod graph_cache;
 mod model;
 mod model_eou;
 mod model_nemotron;
@@ -74,6 +75,8 @@ mod transcriber;
 mod vocab;
 
 pub use error::{Error, Result};
+#[cfg(feature = "cuda")]
+pub use execution::{CudaConvAlgorithmSearch, CudaOptions};
 pub use execution::{ExecutionProvider, ModelConfig as ExecutionConfig};
 pub use parakeet::Parakeet;
 pub use parakeet_tdt::ParakeetTDT;
