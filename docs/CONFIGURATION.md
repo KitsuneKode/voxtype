@@ -650,6 +650,8 @@ max_duration_secs = 120  # Allow 2-minute recordings
 
 When `true`, a recording whose transcription fails is saved as a WAV file in `~/.local/state/voxtype/failed-audio/` (or `$XDG_STATE_HOME/voxtype/failed-audio/`), and the "Transcription Failed" notification gives the `voxtype transcribe` command to retry it. The 20 most recent are kept and older ones are removed automatically. The directory and the files are private to your user (modes `0700` and `0600`).
 
+A take reaches this only when nothing could transcribe it. With Parakeet on a GPU, a model that can't load or run there (another program filled the GPU) first gets the same model on the CPU, for that take only; the next take tries the GPU again. When the CPU fails too, the audio is kept from where the key went down (never the warm microphone's pre-roll, never a private field's), the dictation's history entry points at it, and the OSD outcome is `audio_kept`. `voxtype history retry ID` (or `last`) transcribes it again and saves the text to the entry.
+
 Set it to `false` to write no audio to disk. A dictation whose transcription fails is then lost, and the notification says the recording was not kept. Files saved earlier stay until you delete them.
 
 ```toml

@@ -75,6 +75,40 @@ pub fn notice_body(saved: Option<&Path>) -> String {
     }
 }
 
+/// Read a kept recording back as 16 kHz mono samples.
+pub fn read(path: &Path) -> anyhow::Result<Vec<f32>> {
+    use anyhow::Context;
+    let reader = hound::WavReader::open(path)
+        .with_context(|| format!("the kept audio {} can't be read", path.display()))?;
+    let spec = reader.spec();
+    anyhow::ensure!(
+        spec.channels == 1 && spec.sample_rate == SAMPLE_RATE,
+        "{} is not a kept recording (16 kHz mono)",
+        path.display()
+    );
+    let scale = i16::MAX as f32;
+    reader
+        .into_samples::<i16>()
+        .map(|s| Ok(s? as f32 / scale))
+        .collect()
+}
+
+/// Transcribe a kept recording again with `config`'s model, and when that
+/// can't be loaded or run (the GPU that failed the take may still be
+/// full), with the same model on the CPU. The engine's own text.
+pub fn transcribe_again(config: &crate::config::Config, path: &Path) -> anyhow::Result<String> {
+    let samples = read(path)?;
+    let first = crate::transcribe::create_transcriber(config).and_then(|t| t.transcribe(&samples));
+    match (first, crate::transcribe::cpu_fallback_config(config)) {
+        (Ok(text), _) => Ok(text),
+        (Err(error), Some(cpu)) => {
+            tracing::warn!("{error}; transcribing on the CPU");
+            Ok(crate::transcribe::create_transcriber(&cpu)?.transcribe(&samples)?)
+        }
+        (Err(error), None) => Err(error.into()),
+    }
+}
+
 fn save_in(
     dir: &Path,
     samples: &[f32],
@@ -180,6 +214,31 @@ mod tests {
         assert_eq!(reader.spec().sample_rate, 16000);
         assert_eq!(reader.spec().channels, 1);
         assert_eq!(reader.len() as usize, samples.len());
+
+        let back = read(&path).unwrap();
+        assert_eq!(back.len(), samples.len());
+        assert!(back
+            .iter()
+            .zip(&samples)
+            .all(|(b, s)| (b - s).abs() < 1.0 / 16000.0));
+    }
+
+    #[test]
+    fn only_a_kept_recording_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read(&dir.path().join("gone.wav")).is_err());
+        let path = dir.path().join("stereo.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        hound::WavWriter::create(&path, spec)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert!(read(&path).is_err());
     }
 
     #[cfg(unix)]

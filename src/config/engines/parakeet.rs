@@ -229,6 +229,11 @@ pub struct ParakeetCpuConfig {
     /// Preview lookahead on CPU (overrides `streaming_right_context_secs`).
     #[serde(default)]
     pub streaming_right_context_secs: Option<f32>,
+
+    /// Run on the CPU even when a GPU provider is usable. Set by the daemon
+    /// for a take the GPU could not serve, never read from a file.
+    #[serde(skip)]
+    pub forced: bool,
 }
 
 // parakeet-rs validates that each context length maps to a mel-frame count

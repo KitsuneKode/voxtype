@@ -291,6 +291,32 @@ async fn execute(
                 &query,
             )?)?)
         }
+        HistoryAction::Retry { id } => {
+            let entry = find(&store, &id)?;
+            let audio = entry.audio_ref.clone().with_context(|| {
+                format!("Dictation {} kept no audio to transcribe again", entry.id)
+            })?;
+            let path = PathBuf::from(&audio);
+            let retry_config = config.clone();
+            let raw = tokio::task::spawn_blocking(move || {
+                voxtype::failed_recording::transcribe_again(&retry_config, &path)
+            })
+            .await??;
+            let text = voxtype::text::TextProcessor::new_for_config(
+                &config.text,
+                config.text_language(),
+                config,
+            )
+            .process(&raw);
+            let updated = store
+                .update(&entry.id, |e| {
+                    e.raw_text = raw.clone();
+                    e.text = text.clone();
+                })?
+                .context("Dictation was deleted before its text could be saved")?;
+            HistoryIndex::open(&db)?.sync(&store)?;
+            Ok(json!({"retried": updated.id, "text": updated.text, "audio": audio}))
+        }
         HistoryAction::Correct { id, text } => {
             let entry = find(&store, &id)?;
             // What the user was looking at when they made the change.

@@ -119,7 +119,11 @@ impl ParakeetStreamingTranscriber {
         );
         let start = std::time::Instant::now();
 
-        let gpu = build_execution_config(None);
+        let gpu = if config.cpu.forced {
+            None
+        } else {
+            build_execution_config(None)
+        };
         let on_cpu = gpu.is_none();
         let final_exec = gpu.unwrap_or_else(|| {
             let threads = config

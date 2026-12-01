@@ -13,6 +13,7 @@ EXAMPLES:
   voxtype history search invoice       Find a dictation by its words
   voxtype history search budget        Search dictations and meetings together
   voxtype history copy                 Copy the last transcript to the clipboard
+  voxtype history retry last           Transcribe a failed dictation's kept audio again
   voxtype history paste 20261114-093012-a1b2c3 --delay-ms 500
                                        Type an old dictation again
   voxtype history correct 20261114-093012-a1b2c3 \"Hyprland, not high land\"
@@ -87,6 +88,18 @@ pub enum HistoryAction {
         /// Wait this long before typing, to focus the target window
         #[arg(long, value_name = "MS", default_value_t = 0)]
         delay_ms: u64,
+    },
+
+    /// Transcribe a failed dictation again from its kept audio
+    ///
+    /// A dictation nothing could transcribe (the model failed on the GPU
+    /// and the CPU) keeps its audio, and its entry names it. This runs the
+    /// configured model on it again (on the CPU when the GPU still fails)
+    /// and saves the text to the entry; `voxtype history copy ID` or
+    /// `paste ID` then sends it.
+    Retry {
+        /// Entry ID, or `last`
+        id: String,
     },
 
     /// Set your own correction of a dictation

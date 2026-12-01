@@ -68,6 +68,10 @@ pub enum OutcomeKind {
     PrivateNotInserted,
     /// The take's window closed before its text was ready: copied instead.
     WindowClosed,
+    /// Nothing could transcribe the take (the model failed to load or run
+    /// on the GPU and the CPU), but its audio was kept to try again with
+    /// `voxtype history retry`.
+    AudioKept,
 }
 
 impl OutcomeKind {
@@ -201,6 +205,7 @@ mod tests {
             (OutcomeKind::ClipboardOnly, "clipboard_only"),
             (OutcomeKind::Recovered, "recovered"),
             (OutcomeKind::PrivateNotInserted, "private_not_inserted"),
+            (OutcomeKind::AudioKept, "audio_kept"),
         ] {
             write_outcome(
                 dir.path(),

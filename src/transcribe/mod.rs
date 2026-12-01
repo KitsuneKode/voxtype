@@ -460,6 +460,31 @@ pub fn create_transcriber(config: &Config) -> Result<Box<dyn Transcriber>, Trans
     }
 }
 
+/// The configured model on the CPU, for a take the GPU could not serve: a
+/// load that failed because another process filled the GPU, or an inference
+/// that ran out of GPU memory. `None` when there is no second session to
+/// fall back to: the engine is not Parakeet ONNX, this build has no GPU
+/// provider (it already runs on the CPU), or `config` is already the
+/// fallback.
+pub fn cpu_fallback_config(config: &Config) -> Option<Config> {
+    if config.engine != TranscriptionEngine::Parakeet
+        || !cfg!(any(
+            feature = "parakeet-cuda",
+            feature = "parakeet-tensorrt",
+            feature = "parakeet-migraphx"
+        ))
+    {
+        return None;
+    }
+    let parakeet = config.parakeet.as_ref()?;
+    if parakeet.cpu.forced || is_gguf_model(&parakeet.model) {
+        return None;
+    }
+    let mut cpu = config.clone();
+    cpu.parakeet.as_mut()?.cpu.forced = true;
+    Some(cpu)
+}
+
 /// Whether an engine's `model` setting names a transcribe.cpp GGUF file
 /// rather than an ONNX model directory. Cohere and Parakeet both dispatch on
 /// it, so the same spelling selects the same runtime for either.
@@ -596,6 +621,32 @@ pub fn create_transcriber_with_config_path(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_gpu_parakeet_has_a_cpu_fallback_and_only_once() {
+        let mut config = Config::default();
+        assert!(cpu_fallback_config(&config).is_none(), "whisper");
+        config.set_model_for(TranscriptionEngine::Parakeet, "parakeet-tdt-0.6b-v2");
+        let gpu_build = cfg!(any(
+            feature = "parakeet-cuda",
+            feature = "parakeet-tensorrt",
+            feature = "parakeet-migraphx"
+        ));
+        let cpu = cpu_fallback_config(&config);
+        assert_eq!(cpu.is_some(), gpu_build);
+        if let Some(cpu) = cpu {
+            let parakeet = cpu.parakeet.as_ref().unwrap();
+            assert!(parakeet.cpu.forced);
+            assert_eq!(parakeet.model, config.parakeet.as_ref().unwrap().model);
+            assert!(!config.parakeet.as_ref().unwrap().cpu.forced, "a copy");
+            assert!(
+                cpu_fallback_config(&cpu).is_none(),
+                "no fallback of a fallback"
+            );
+        }
+        config.parakeet.as_mut().unwrap().model = "/models/parakeet.gguf".into();
+        assert!(cpu_fallback_config(&config).is_none(), "transcribe.cpp");
+    }
     use super::*;
 
     /// Every engine reports its result through `log_transcription`: the

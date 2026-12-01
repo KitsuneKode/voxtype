@@ -287,7 +287,12 @@ pub(crate) fn lines_from_tokens(tokens: &[TimedToken]) -> Vec<TimedSegment> {
 /// one is usable, otherwise the CPU with `[parakeet.cpu] threads` (default:
 /// one per performance core).
 pub(super) fn final_execution_config(config: &ParakeetConfig) -> ExecutionConfig {
-    match build_execution_config(None) {
+    let gpu = if config.cpu.forced {
+        None
+    } else {
+        build_execution_config(None)
+    };
+    match gpu {
         Some(gpu) => match config.threads {
             Some(n) => gpu.with_intra_threads(n),
             None => gpu,

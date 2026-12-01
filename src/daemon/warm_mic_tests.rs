@@ -775,11 +775,7 @@ async fn pre_roll_never_reaches_the_disk() {
         .unwrap();
     assert_eq!(wav_len(&runtime.join("last_take.wav")), pressed);
 
-    daemon
-        .keep_failed_recording(&State::Transcribing {
-            audio: warm_take(pre, pressed),
-        })
-        .await;
+    assert!(daemon.keep_failed_audio(&warm_take(pre, pressed)).await);
     let failed: Vec<_> = std::fs::read_dir(crate::failed_recording::dir())
         .unwrap()
         .map(|e| e.unwrap().path())

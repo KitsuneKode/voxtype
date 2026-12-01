@@ -724,6 +724,7 @@ async fn retry_failed_final_pass(
     audio: Arc<Vec<f32>>,
     sample_rate: u32,
     started: std::time::Instant,
+    cpu: Option<(CpuFallback, Config)>,
 ) -> std::result::Result<String, crate::error::TranscribeError> {
     let error = match first {
         Ok(text) => return Ok(text),
@@ -736,12 +737,20 @@ async fn retry_failed_final_pass(
         error
     );
     tokio::task::spawn_blocking(move || {
-        crate::transcribe::segment::transcribe_in_pieces(
+        let pieces = crate::transcribe::segment::transcribe_in_pieces(
             transcriber.as_ref(),
             &audio,
             sample_rate,
             FINAL_PASS_RETRY_PIECE_SECS,
-        )
+        );
+        // Still failing in short pieces: the GPU is out of reach for now.
+        // The same model on the CPU decodes the take instead.
+        match (pieces, cpu) {
+            (Err(error), Some((cpu, config))) => {
+                transcribe_with_cpu_fallback(Err(error), &cpu, &config, &audio)
+            }
+            (pieces, _) => pieces,
+        }
     })
     .await
     .unwrap_or_else(|e| {
@@ -753,17 +762,19 @@ async fn retry_failed_final_pass(
 
 /// The final pass's text, and one log line for every outcome with its time,
 /// so a slow take can always be told apart from a failed one.
+/// `Ok(None)` is a pass that heard no speech; `Err` one that failed, with
+/// its error, so a take whose stream typed nothing can keep its audio.
 fn final_pass_text(
     result: std::result::Result<String, crate::error::TranscribeError>,
     secs: f32,
     started: std::time::Instant,
     when: &str,
-) -> Option<String> {
+) -> std::result::Result<Option<String>, String> {
     let ms = started.elapsed().as_millis();
     match result {
         Ok(text) if !text.trim().is_empty() => {
             tracing::info!("Final pass decoded {:.1}s in {}ms{}", secs, ms, when);
-            Some(text.trim().to_string())
+            Ok(Some(text.trim().to_string()))
         }
         Ok(_) => {
             tracing::info!(
@@ -772,7 +783,7 @@ fn final_pass_text(
                 ms,
                 when
             );
-            None
+            Ok(None)
         }
         Err(e) => {
             tracing::warn!(
@@ -782,7 +793,7 @@ fn final_pass_text(
                 when,
                 e
             );
-            None
+            Err(e.to_string())
         }
     }
 }
@@ -1600,7 +1611,9 @@ fn read_model_override() -> Option<String> {
 type TranscriptionResult = std::result::Result<String, crate::error::TranscribeError>;
 
 /// A running final pass: its text (none when it failed) and the audio it decoded.
-type FinalPassTask = tokio::task::JoinHandle<(Option<String>, Arc<Vec<f32>>)>;
+/// The final pass's text (see [`final_pass_text`]) and the audio it decoded.
+type FinalPassTask =
+    tokio::task::JoinHandle<(std::result::Result<Option<String>, String>, Arc<Vec<f32>>)>;
 
 /// Background construction of a transcriber.
 type TranscriberLoadTask = tokio::task::JoinHandle<
@@ -1615,6 +1628,58 @@ struct PendingStreamingLoad {
     task: TranscriberLoadTask,
     /// Loads already retried for this take (see `STREAMING_LOAD_RETRY_MS`).
     attempt: usize,
+    /// This load is the CPU fallback, the last thing tried.
+    on_cpu: bool,
+}
+
+/// Builds the configured model on the CPU for a take the GPU could not
+/// serve; `None` when the engine has no CPU session to fall back to
+/// ([`crate::transcribe::cpu_fallback_config`]). A daemon field, so tests
+/// can stand in a fake for a real model.
+type CpuFallback = Arc<
+    dyn Fn(
+            &Config,
+        )
+            -> Option<std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>>
+        + Send
+        + Sync,
+>;
+
+fn load_on_cpu() -> CpuFallback {
+    Arc::new(|config| {
+        let cpu = crate::transcribe::cpu_fallback_config(config)?;
+        tracing::warn!("Loading the model on the CPU for this take");
+        Some(crate::transcribe::create_transcriber(&cpu).map(Arc::from))
+    })
+}
+
+/// Transcribe `audio` with `first`, and when it can't be had or fails, with
+/// the same model on the CPU. When both fail the first error is reported:
+/// it names the real cause.
+fn transcribe_with_cpu_fallback(
+    first: std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
+    cpu: &CpuFallback,
+    config: &Config,
+    audio: &[f32],
+) -> TranscriptionResult {
+    let error = match first.and_then(|t| t.transcribe(audio)) {
+        Ok(text) => return Ok(text),
+        Err(error) => error,
+    };
+    let Some(fallback) = cpu(config) else {
+        return Err(error);
+    };
+    tracing::warn!("Transcription failed ({error}); transcribing the take on the CPU");
+    match fallback.and_then(|t| t.transcribe(audio)) {
+        Ok(text) => {
+            tracing::info!("The CPU transcribed the take");
+            Ok(text)
+        }
+        Err(cpu_error) => {
+            tracing::error!("The CPU could not transcribe the take either: {cpu_error}");
+            Err(error)
+        }
+    }
 }
 
 /// A cold streaming load that fails while the take is still live is tried
@@ -1647,6 +1712,11 @@ pub struct Daemon {
     queue: Arc<TakeQueue>,
     frozen: Option<Overrides>,
     mic: audio::cpal_capture::DictationMic,
+    /// Loads the model on the CPU for a take the GPU could not serve.
+    cpu_fallback: CpuFallback,
+    /// `transcriber_preloaded` is that CPU fallback. It is dropped once the
+    /// take is over, so the next take tries the GPU again.
+    preloaded_on_cpu: bool,
     pre_roll_samples: usize,
     /// Samples the release tail added after this take's stop; like
     /// pre-roll they don't count toward the too-short guard.
@@ -2088,6 +2158,14 @@ impl Daemon {
             queue: Arc::new(TakeQueue::new(state_file_path.clone())),
             frozen: None,
             mic: Default::default(),
+            // Tests never load a real model: a test that needs the fallback
+            // stands in its own.
+            cpu_fallback: if cfg!(test) {
+                Arc::new(|_: &Config| None)
+            } else {
+                load_on_cpu()
+            },
+            preloaded_on_cpu: false,
             pre_roll_samples: 0,
             release_tail_samples: 0,
             start_request: None,
@@ -2635,7 +2713,7 @@ impl Daemon {
                 // A silent microphone is the history's "heard no speech",
                 // seen before transcription instead of after it.
                 OutcomeKind::NoInput => Outcome::NoSpeech,
-                OutcomeKind::Error => Outcome::TranscriptionFailed,
+                OutcomeKind::Error | OutcomeKind::AudioKept => Outcome::TranscriptionFailed,
                 OutcomeKind::OutputFailed
                 | OutcomeKind::PrivateNotInserted
                 | OutcomeKind::Failed
@@ -2973,6 +3051,7 @@ impl Daemon {
                     samples_rx: Some(samples_rx),
                     task,
                     attempt: 0,
+                    on_cpu: false,
                 });
                 None
             }
@@ -3089,7 +3168,11 @@ impl Daemon {
     ) {
         let transcriber = match loaded {
             Ok(Ok(t)) => {
+                if pending.on_cpu {
+                    tracing::warn!("The model loaded on the CPU; this take goes on there");
+                }
                 self.transcriber_preloaded = Some(t.clone());
+                self.preloaded_on_cpu = pending.on_cpu;
                 self.publish_engine_backend();
                 self.touch_transcriber_used();
                 if state.is_streaming() {
@@ -3098,32 +3181,37 @@ impl Daemon {
                 t
             }
             Ok(Err(e)) => {
-                if let Some(&wait) = STREAMING_LOAD_RETRY_MS.get(pending.attempt) {
-                    if state.is_streaming() {
-                        tracing::warn!(
-                            "Failed to load streaming transcriber: {}; the recording continues, loading again in {} ms",
-                            e,
-                            wait
-                        );
-                        let config = self.config.clone();
-                        pending.task = tokio::task::spawn_blocking(move || {
-                            std::thread::sleep(Duration::from_millis(wait));
-                            crate::transcribe::create_transcriber(&config).map(Arc::from)
-                        });
-                        pending.attempt += 1;
-                        self.streaming_load_task = Some(pending);
-                        return;
-                    }
-                }
+                let Some(pending) = self.load_streaming_again(pending, state, &e.to_string())
+                else {
+                    return;
+                };
                 tracing::error!("Failed to load streaming transcriber: {}", e);
-                self.fail_streaming_load(state, audio_capture, streaming_session, streaming_chain)
-                    .await;
+                drop(pending);
+                self.fail_streaming_load(
+                    state,
+                    audio_capture,
+                    streaming_session,
+                    streaming_chain,
+                    format!("the model could not be loaded: {e}"),
+                )
+                .await;
                 return;
             }
             Err(e) => {
+                let Some(pending) = self.load_streaming_again(pending, state, &e.to_string())
+                else {
+                    return;
+                };
                 tracing::error!("Streaming transcriber load task panicked: {}", e);
-                self.fail_streaming_load(state, audio_capture, streaming_session, streaming_chain)
-                    .await;
+                drop(pending);
+                self.fail_streaming_load(
+                    state,
+                    audio_capture,
+                    streaming_session,
+                    streaming_chain,
+                    format!("the model load crashed: {e}"),
+                )
+                .await;
                 return;
             }
         };
@@ -3135,8 +3223,14 @@ impl Daemon {
         if audio_capture.is_some() {
             let Some(streaming) = transcriber.as_streaming() else {
                 tracing::error!("Loaded model does not support streaming");
-                self.fail_streaming_load(state, audio_capture, streaming_session, streaming_chain)
-                    .await;
+                self.fail_streaming_load(
+                    state,
+                    audio_capture,
+                    streaming_session,
+                    streaming_chain,
+                    "the loaded model does not stream".into(),
+                )
+                .await;
                 return;
             };
             if let Some(samples_rx) = pending.samples_rx.take() {
@@ -3152,6 +3246,7 @@ impl Daemon {
                             audio_capture,
                             streaming_session,
                             streaming_chain,
+                            format!("the stream could not start: {e}"),
                         )
                         .await;
                     }
@@ -3212,12 +3307,60 @@ impl Daemon {
         }
     }
 
+    /// After a failed load for a live take, the next thing to try: the GPU
+    /// again after each wait in `STREAMING_LOAD_RETRY_MS`, then the model on
+    /// the CPU. The mic keeps recording into `samples_rx` meanwhile. Gives
+    /// `pending` back when nothing is left to try or the take is over.
+    fn load_streaming_again(
+        &mut self,
+        mut pending: PendingStreamingLoad,
+        state: &State,
+        error: &str,
+    ) -> Option<PendingStreamingLoad> {
+        if !state.is_streaming() || pending.on_cpu {
+            return Some(pending);
+        }
+        let config = self.config.clone();
+        if let Some(&wait) = STREAMING_LOAD_RETRY_MS.get(pending.attempt) {
+            tracing::warn!(
+                "Failed to load streaming transcriber: {}; the recording continues, loading again in {} ms",
+                error,
+                wait
+            );
+            pending.task = tokio::task::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(wait));
+                crate::transcribe::create_transcriber(&config).map(Arc::from)
+            });
+            pending.attempt += 1;
+        } else {
+            tracing::warn!(
+                "Failed to load streaming transcriber: {}; the recording continues, loading the model on the CPU",
+                error
+            );
+            let cpu = self.cpu_fallback.clone();
+            pending.task = tokio::task::spawn_blocking(move || {
+                cpu(&config).unwrap_or_else(|| {
+                    Err(crate::error::TranscribeError::InitFailed(
+                        "this engine has no CPU fallback".into(),
+                    ))
+                })
+            });
+            pending.on_cpu = true;
+        }
+        self.streaming_load_task = Some(pending);
+        None
+    }
+
+    /// End a streaming take whose model never came up, on the GPU or the
+    /// CPU. Its audio is not thrown away: it is kept for `voxtype history
+    /// retry` (without pre-roll, never for a private field).
     async fn fail_streaming_load(
         &mut self,
         state: &mut State,
         audio_capture: &mut Option<Box<dyn AudioCapture>>,
         streaming_session: &mut Option<StreamingSession>,
         streaming_chain: &mut Option<Vec<Box<dyn TextOutput>>>,
+        error: String,
     ) {
         if !state.is_streaming() {
             return;
@@ -3225,10 +3368,16 @@ impl Daemon {
         self.active_transcriber = None;
         self.cut_streaming_audio();
         self.abandon_final_pass();
-        self.streaming_final_audio = None;
+        let mut audio = self.streaming_final_audio.take().unwrap_or_default();
         self.stop_streaming_drain_pump();
         if let Some(mut c) = audio_capture.take() {
-            let _ = c.stop().await;
+            if let Ok(samples) = c.stop().await {
+                audio = samples;
+            }
+        }
+        let recovery = std::mem::take(&mut self.streaming_recovery_audio);
+        if audio.is_empty() {
+            audio = recovery;
         }
         self.restore_recording_media();
         if let Some(preview) = self.streaming_preview.take() {
@@ -3239,7 +3388,11 @@ impl Daemon {
         *streaming_chain = None;
         self.end_external_session(true).await;
         self.discard_recording_overrides();
-        self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
+        self.history_note(|p| {
+            p.transcribing(audio.len());
+            p.outcome(crate::history::Outcome::TranscriptionFailed, Some(error))
+        });
+        self.end_failed_take(&audio).await;
         *state = State::Idle;
         self.update_state("idle");
         self.play_feedback(SoundEvent::Error);
@@ -3256,6 +3409,7 @@ impl Daemon {
         let secs = captured.len() as f32 / sample_rate as f32;
         let captured = Arc::new(captured);
         let transcriber_retry = transcriber.clone();
+        let cpu = self.final_pass_cpu_fallback();
         self.final_pass_task = Some(tokio::spawn(async move {
             let started = std::time::Instant::now();
             let first = match incremental {
@@ -3278,6 +3432,7 @@ impl Daemon {
                 captured.clone(),
                 sample_rate,
                 started,
+                cpu,
             )
             .await;
             (
@@ -3454,6 +3609,7 @@ impl Daemon {
                 {
                     Ok(t) => t,
                     Err(()) => {
+                        self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
                         *state = State::Idle;
                         self.update_state("idle");
                         return;
@@ -3664,7 +3820,7 @@ impl Daemon {
                     );
                     let captured = Arc::new(captured);
                     self.final_pass_task =
-                        Some(tokio::spawn(async move { (Some(text), captured) }));
+                        Some(tokio::spawn(async move { (Ok(Some(text)), captured) }));
                     self.update_state("transcribing");
                     return;
                 }
@@ -3812,9 +3968,27 @@ impl Daemon {
                 ))
             });
         let sample_rate = self.config.audio.sample_rate;
+        let cpu = self.final_pass_cpu_fallback();
         let result =
-            retry_failed_final_pass(first, transcriber_retry, audio, sample_rate, started).await;
-        final_pass_text(result, secs, started, "")
+            retry_failed_final_pass(first, transcriber_retry, audio, sample_rate, started, cpu)
+                .await;
+        final_pass_text(result, secs, started, "").ok().flatten()
+    }
+
+    /// A model loaded on the CPU for a take the GPU could not serve is
+    /// dropped once that take is over, so the next take tries the GPU again.
+    fn drop_cpu_fallback(&mut self) {
+        if std::mem::take(&mut self.preloaded_on_cpu) {
+            tracing::info!("Dropping the model loaded on the CPU; the next take loads on the GPU");
+            self.transcriber_preloaded = None;
+            self.transcriber_last_used = None;
+        }
+    }
+
+    /// The CPU fallback for a final pass that failed on the GPU, unless the
+    /// model already runs on the CPU.
+    fn final_pass_cpu_fallback(&self) -> Option<(CpuFallback, Config)> {
+        (!self.preloaded_on_cpu).then(|| (self.cpu_fallback.clone(), self.config.clone()))
     }
 
     /// Show `text` as this take's preedit, if it has one.
@@ -4103,9 +4277,28 @@ impl Daemon {
             // recording does, so a stray tap still never becomes text.
             let mut text = streamed;
             if let Some(task) = self.final_pass_task.take() {
-                let (final_text, audio) =
-                    task.await.unwrap_or_else(|_| (None, Arc::new(Vec::new())));
+                let (final_text, audio) = task
+                    .await
+                    .unwrap_or_else(|_| (Ok(None), Arc::new(Vec::new())));
                 let _ = self.save_last_take(audio.clone()).await;
+                let final_text = match final_text {
+                    // Nothing streamed and nothing decoded it, on the GPU
+                    // or the CPU: the take's audio is all there is.
+                    Err(error) if text.is_empty() => {
+                        if let Some(p) = preview {
+                            p.clear();
+                        }
+                        self.end_preedit();
+                        self.history_note(|p| {
+                            p.outcome(crate::history::Outcome::TranscriptionFailed, Some(error))
+                        });
+                        self.end_failed_take(&audio).await;
+                        self.reset_to_idle(state).await;
+                        return;
+                    }
+                    Err(_) => None,
+                    Ok(text) => text,
+                };
                 if let Some(final_text) = final_text {
                     if text.is_empty() {
                         let no_speech = match &self.vad {
@@ -4416,6 +4609,7 @@ impl Daemon {
         let mut whisper_config = self.config.clone();
         whisper_config.engine = crate::config::TranscriptionEngine::Whisper;
         self.active_transcriber = None;
+        let cpu = self.cpu_fallback.clone();
         self.transcription_task = Some(tokio::task::spawn_blocking(move || {
             let build = |whisper: bool| -> std::result::Result<
                 Arc<dyn Transcriber>,
@@ -4431,15 +4625,13 @@ impl Daemon {
                     }
                 }
             };
-            match build(prefer_whisper) {
-                Ok(transcriber) => transcriber.transcribe(&samples),
-                Err(error) => {
-                    tracing::warn!(
-                        "Recovery transcriber unavailable ({error}); trying the other one"
-                    );
-                    build(!prefer_whisper)?.transcribe(&samples)
-                }
-            }
+            let first = build(prefer_whisper).or_else(|error| {
+                tracing::warn!("Recovery transcriber unavailable ({error}); trying the other one");
+                build(!prefer_whisper)
+            });
+            // The GPU that failed the stream may fail this too; the same
+            // model on the CPU is the last thing tried.
+            transcribe_with_cpu_fallback(first, &cpu, &running_config, &samples)
         }));
         send_notification(
             "Dictation Recovered",
@@ -5106,22 +5298,40 @@ impl Daemon {
         .await;
     }
 
-    /// Save the audio of a recording whose transcription failed, so the
-    /// failure costs a retry instead of the whole dictation, and tell the
-    /// user where it is and how to retry it. With `[audio]
-    /// keep_failed_recordings` off nothing is written, and the notification
-    /// says so instead of naming a file.
-    async fn keep_failed_recording(&self, state: &State) {
-        let State::Transcribing { audio } = state else {
-            return;
-        };
-        if audio.is_empty() {
-            return;
+    /// [`end_failed_take`](Self::end_failed_take) for the audio a batch
+    /// transcription was given.
+    async fn end_failed_recording(&self, state: &State) {
+        match state {
+            State::Transcribing { audio } => self.end_failed_take(audio).await,
+            _ => self.end_failed_take(&[]).await,
         }
-        let audio = audio[self.pre_roll_samples.min(audio.len())..].to_vec();
+    }
+
+    /// End a take whose transcription failed for good: keep its audio where
+    /// that is allowed, and tell the OSD whether it was kept.
+    async fn end_failed_take(&self, audio: &[f32]) {
+        let kept = self.keep_failed_audio(audio).await;
+        self.publish_osd_outcome(
+            if kept {
+                osd::session::OutcomeKind::AudioKept
+            } else {
+                osd::session::OutcomeKind::Error
+            },
+            0,
+        );
+    }
+
+    /// Keep the audio of a take nothing could transcribe (see
+    /// [`crate::failed_recording`]) and note it on the take's history entry
+    /// (`audio_ref`), which `voxtype history retry` transcribes again. The
+    /// pre-roll is cut off first, and a private take keeps nothing. Whether
+    /// a file was written.
+    async fn keep_failed_audio(&self, audio: &[f32]) -> bool {
+        let audio = &audio[self.pre_roll_samples.min(audio.len())..];
         if audio.is_empty() {
-            return;
+            return false;
         }
+        let audio = audio.to_vec();
         let private = !self.take_audio_may_be_kept();
         let keep = self.config.audio.keep_failed_recordings && !private;
         let saved =
@@ -5131,6 +5341,14 @@ impl Daemon {
                 .and_then(|r| r);
         match saved {
             Ok(saved) => {
+                let mut entry = None;
+                if let Some(path) = &saved {
+                    let reference = path.display().to_string();
+                    self.history_note(|p| {
+                        p.entry.audio_ref = Some(reference);
+                        entry = Some(p.entry.id.clone());
+                    });
+                }
                 // The retry command stays up until dismissed so it can be
                 // copied. With nothing to retry, the notice just times out.
                 let lifetime = match &saved {
@@ -5151,11 +5369,14 @@ impl Daemon {
                         Lifetime::Millis(10000)
                     }
                 };
-                let body = if private {
+                let mut body = if private {
                     crate::failed_recording::PRIVATE_NOTICE.to_string()
                 } else {
                     crate::failed_recording::notice_body(saved.as_deref())
                 };
+                if let Some(id) = entry {
+                    body.push_str(&format!("\nor: voxtype history retry {id}"));
+                }
                 send_notification_with_lifetime(
                     "Transcription Failed",
                     &body,
@@ -5165,8 +5386,12 @@ impl Daemon {
                     lifetime,
                 )
                 .await;
+                saved.is_some()
             }
-            Err(e) => tracing::error!("Could not save the failed recording: {}", e),
+            Err(e) => {
+                tracing::error!("Could not save the failed recording: {}", e);
+                false
+            }
         }
     }
 
@@ -5396,8 +5621,6 @@ impl Daemon {
                     Config::runtime_dir().join(crate::status_json::MODEL_UNAVAILABLE_FILE),
                 );
             }
-        } else {
-            self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
         }
         result
     }
@@ -7322,22 +7545,37 @@ impl Daemon {
             samples.len() as f32 / 16000.0
         );
         self.begin_recovered_take(state, &samples);
-        let transcriber = match self.get_transcriber_for_recording(None).await {
-            Ok(transcriber) => transcriber,
-            Err(()) => {
-                self.history_note(|p| {
-                    p.outcome(
-                        crate::history::Outcome::TranscriptionFailed,
-                        Some("the model could not be loaded".into()),
-                    )
-                });
-                self.reset_to_idle(state).await;
-                return;
-            }
+        self.spawn_take_transcription(samples, None).await;
+    }
+
+    /// Transcribe a take's `samples` in the background with the model for
+    /// `model_override`. A take is not lost to the model: when it can't be
+    /// loaded or fails on the GPU, the same model transcribes it on the CPU,
+    /// and when that fails too the result handler keeps the audio.
+    async fn spawn_take_transcription(
+        &mut self,
+        samples: Vec<f32>,
+        model_override: Option<String>,
+    ) {
+        let first = self
+            .get_transcriber_for_recording(model_override.as_deref())
+            .await
+            .map_err(|()| {
+                crate::error::TranscribeError::InitFailed("the model could not be loaded".into())
+            });
+        // Hold an Arc clone so the result handler can query
+        // post-transcription metadata (e.g. detected language for layout
+        // hints, issue #180) without re-fetching the transcriber.
+        self.active_transcriber = first.as_ref().ok().cloned();
+        // An override model has no CPU twin here: the fallback would be
+        // another model than the one asked for.
+        let cpu = match model_override {
+            None => self.cpu_fallback.clone(),
+            Some(_) => Arc::new(|_: &Config| None),
         };
-        self.active_transcriber = Some(transcriber.clone());
+        let config = self.config.clone();
         self.transcription_task = Some(tokio::task::spawn_blocking(move || {
-            transcriber.transcribe(&samples)
+            transcribe_with_cpu_fallback(first, &cpu, &config, &samples)
         }));
     }
 
@@ -7451,32 +7689,7 @@ impl Daemon {
         };
         self.update_state("transcribing");
 
-        let transcriber = match self
-            .get_transcriber_for_recording(model_override.as_deref())
-            .await
-        {
-            Ok(transcriber) => transcriber,
-            Err(()) => {
-                self.history_note(|p| {
-                    p.outcome(
-                        crate::history::Outcome::TranscriptionFailed,
-                        Some("the model could not be loaded".into()),
-                    )
-                });
-                self.reset_to_idle(state).await;
-                return false;
-            }
-        };
-
-        // Spawn transcription task (non-blocking)
-        // Hold an Arc clone so the result handler can query
-        // post-transcription metadata (e.g. detected language
-        // for layout hints, issue #180) without re-fetching
-        // the transcriber.
-        self.active_transcriber = Some(transcriber.clone());
-        self.transcription_task = Some(tokio::task::spawn_blocking(move || {
-            transcriber.transcribe(&samples)
-        }));
+        self.spawn_take_transcription(samples, model_override).await;
         true
     }
 
@@ -8374,8 +8587,7 @@ impl Daemon {
                         Some(e.to_string()),
                     )
                 });
-                self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
-                self.keep_failed_recording(state).await;
+                self.end_failed_recording(state).await;
                 self.reset_to_idle(state).await;
             }
             Err(e) => {
@@ -8391,8 +8603,7 @@ impl Daemon {
                             Some("the transcription engine crashed".into()),
                         )
                     });
-                    self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
-                    self.keep_failed_recording(state).await;
+                    self.end_failed_recording(state).await;
 
                     // spawn_blocking already kept the panic from reaching the
                     // daemon, so this is not about survival. It is about not
@@ -8516,8 +8727,10 @@ impl Daemon {
             return;
         };
         self.model_failed_at_startup = true;
+        let runtime = Config::runtime_dir();
+        let _ = std::fs::create_dir_all(&runtime);
         let _ = std::fs::write(
-            Config::runtime_dir().join(crate::status_json::MODEL_UNAVAILABLE_FILE),
+            runtime.join(crate::status_json::MODEL_UNAVAILABLE_FILE),
             format!("{e}\n"),
         );
         tracing::error!("Failed to preload model: {}", e);
@@ -9102,6 +9315,7 @@ impl Daemon {
 
         loop {
             if state.is_idle() {
+                self.drop_cpu_fallback();
                 self.frozen = None;
                 self.take = None;
                 self.streaming_preview = None;
@@ -9366,6 +9580,7 @@ impl Daemon {
                                 match self.get_transcriber_for_recording(model_override.as_deref()).await {
                                     Ok(transcriber) => transcriber,
                                     Err(()) => {
+                                        self.publish_osd_outcome(osd::session::OutcomeKind::Error, 0);
                                         self.reset_to_idle(&mut state).await;
                                         continue;
                                     }
@@ -10124,6 +10339,7 @@ mod tests {
         include!("daemon/queued_dictation_tests.rs");
         include!("daemon/warm_mic_tests.rs");
         include!("daemon/history_contract_tests.rs");
+        include!("daemon/take_reliability_tests.rs");
     }
 
     #[cfg(all(target_os = "linux", feature = "cohere-gguf"))]
@@ -11906,7 +12122,7 @@ while True:
         let first = fake.transcribe(&audio);
         assert!(first.is_err());
         let started = std::time::Instant::now();
-        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started)
+        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None)
             .await
             .unwrap();
         let calls = fake.calls.lock().unwrap().clone();
@@ -11923,7 +12139,7 @@ while True:
         assert!(text.starts_with("piece2 piece3"), "{text}");
         assert_eq!(
             final_pass_text(Ok(text.clone()), 36.0, started, ""),
-            Some(text)
+            Ok(Some(text))
         );
     }
 
@@ -11936,19 +12152,17 @@ while True:
         let audio = Arc::new(paused_speech(8));
         let first = fake.transcribe(&audio);
         let started = std::time::Instant::now();
-        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started).await;
+        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None).await;
         assert_eq!(text.unwrap(), "piece1");
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
-        assert_eq!(final_pass_text(Ok("  ".into()), 8.0, started, ""), None);
-        assert_eq!(
-            final_pass_text(
-                Err(crate::error::TranscribeError::InferenceFailed("x".into())),
-                8.0,
-                started,
-                ""
-            ),
-            None
-        );
+        assert_eq!(final_pass_text(Ok("  ".into()), 8.0, started, ""), Ok(None));
+        assert!(final_pass_text(
+            Err(crate::error::TranscribeError::InferenceFailed("x".into())),
+            8.0,
+            started,
+            ""
+        )
+        .is_err());
     }
 
     /// The event loop is the only reader of a meeting's events, and it runs
@@ -12080,6 +12294,7 @@ while True:
 
     fn failed_streaming_load(
         attempt: usize,
+        on_cpu: bool,
     ) -> (
         PendingStreamingLoad,
         std::result::Result<
@@ -12101,6 +12316,7 @@ while True:
                 samples_rx: Some(rx),
                 task,
                 attempt,
+                on_cpu,
             },
             loaded,
         )
@@ -12109,7 +12325,7 @@ while True:
     #[tokio::test]
     async fn a_failed_cold_load_during_a_take_loads_again_and_keeps_recording() {
         let mut daemon = parakeet_daemon(false);
-        let (pending, loaded) = failed_streaming_load(0);
+        let (pending, loaded) = failed_streaming_load(0, false);
         let mut state = non_file_streaming_state();
         let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
 
@@ -12140,10 +12356,20 @@ while True:
         }
     }
 
+    /// After the last GPU retry the model is loaded on the CPU, the take
+    /// still live; only when the CPU fails too does the take end.
     #[tokio::test]
-    async fn a_cold_load_that_keeps_failing_ends_the_take_after_the_last_retry() {
+    async fn a_cold_load_that_keeps_failing_tries_the_cpu_then_ends_the_take() {
         let mut daemon = parakeet_daemon(false);
-        let (pending, loaded) = failed_streaming_load(STREAMING_LOAD_RETRY_MS.len());
+        let cpu_tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tried = cpu_tried.clone();
+        daemon.cpu_fallback = Arc::new(move |_: &Config| {
+            tried.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(Err(crate::error::TranscribeError::InitFailed(
+                "cpu too".into(),
+            )))
+        });
+        let (pending, loaded) = failed_streaming_load(STREAMING_LOAD_RETRY_MS.len(), false);
         let mut state = non_file_streaming_state();
         let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
 
@@ -12158,7 +12384,30 @@ while True:
                 &mut chain,
             )
             .await;
+        let mut cpu = daemon
+            .streaming_load_task
+            .take()
+            .expect("the CPU is tried after the GPU");
+        assert!(cpu.on_cpu);
+        assert!(
+            cpu.samples_rx.is_some(),
+            "the buffered mic audio goes along"
+        );
+        assert!(state.is_streaming(), "the take is still live");
+        let loaded = (&mut cpu.task).await;
+        assert!(cpu_tried.load(std::sync::atomic::Ordering::SeqCst));
 
+        daemon
+            .complete_streaming_load(
+                cpu,
+                loaded,
+                &mut state,
+                &mut audio_capture,
+                &mut handle,
+                &mut session,
+                &mut chain,
+            )
+            .await;
         assert!(daemon.streaming_load_task.is_none());
         assert!(matches!(state, State::Idle));
     }
@@ -12166,7 +12415,7 @@ while True:
     #[tokio::test]
     async fn a_failed_cold_load_after_the_take_ended_is_not_retried() {
         let mut daemon = parakeet_daemon(false);
-        let (pending, loaded) = failed_streaming_load(0);
+        let (pending, loaded) = failed_streaming_load(0, false);
         let mut state = State::Idle;
         let (mut audio_capture, mut handle, mut session, mut chain) = (None, None, None, None);
 
@@ -12200,6 +12449,7 @@ while True:
             samples_rx: Some(rx),
             task,
             attempt: 0,
+            on_cpu: false,
         };
         let mut state = State::Idle;
         let mut audio_capture = None;
