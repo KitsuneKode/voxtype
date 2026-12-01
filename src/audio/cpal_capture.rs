@@ -813,6 +813,30 @@ mod tests {
         assert!(lock(&mic.parked).is_none());
     }
 
+    /// The warm window ends on time, not merely eventually: the stream (and
+    /// the microphone indicator with it) closes `warm_mic_secs` after the
+    /// take's stop, within a scheduling slack, with no command to wake it.
+    #[test]
+    fn a_warm_stream_closes_at_the_end_of_its_window_not_later() {
+        use super::*;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (closed, done) = std::sync::mpsc::channel();
+        let window = Duration::from_millis(300);
+        let thread = thread::spawn(move || {
+            serve_stream(rx, Some(window), |()| StreamState::Warm);
+            closed.send(Instant::now()).unwrap();
+        });
+        let stopped = Instant::now();
+        tx.send(()).unwrap();
+        let at = done.recv_timeout(Duration::from_secs(2)).unwrap() - stopped;
+        assert!(at >= window, "closed early: {at:?}");
+        assert!(
+            at < window + Duration::from_millis(150),
+            "closed late: {at:?}"
+        );
+        thread.join().unwrap();
+    }
+
     #[test]
     fn warm_window_closes_without_another_command() {
         use super::*;

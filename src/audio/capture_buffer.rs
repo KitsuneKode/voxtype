@@ -226,6 +226,59 @@ mod tests {
         assert_eq!(b.digital_silence(), Some(0), "every take starts over");
     }
 
+    /// At a real device rate the ring holds the last `pre_roll_ms` of what
+    /// the microphone heard and nothing older: a second of a ramp from 0 to
+    /// 1, warm at 48 kHz with 250 ms of pre-roll, resumes as 250 ms at
+    /// 16 kHz whose level averages the ramp's last quarter.
+    #[test]
+    fn the_pre_roll_is_the_last_pre_roll_ms_at_the_device_rate() {
+        let (rate, pre_roll_ms) = (48000usize, 250usize);
+        let mut b = CaptureBuffer::Closed;
+        b.stop(Some(rate * pre_roll_ms / 1000));
+        let ramp: Vec<f32> = (0..rate).map(|i| i as f32 / rate as f32).collect();
+        for callback in ramp.chunks(480) {
+            b.push(callback.to_vec());
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        let prefix = b.start(tx, rate as u32, 16000);
+        assert!(
+            (3900..=4100).contains(&prefix),
+            "250 ms at 16 kHz, give or take the resampler: {prefix}"
+        );
+        let sent = rx.try_recv().unwrap();
+        assert_eq!(sent.len(), prefix);
+        let middle = &sent[200..sent.len() - 200];
+        let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+        assert!((mean - 0.875).abs() < 0.02, "the last quarter: {mean}");
+        assert!(
+            middle.iter().all(|&s| s > 0.7),
+            "nothing from before the last 250 ms"
+        );
+    }
+
+    /// A cancel stops the take's capture like any stop. Nothing the take
+    /// recorded is left for the next take's pre-roll: a take right after
+    /// it starts with none, and one later starts with only what came after
+    /// the cancel.
+    #[test]
+    fn a_cancelled_take_never_reaches_the_next_pre_roll() {
+        let mut b = CaptureBuffer::Closed;
+        b.stop(Some(4));
+        let (tx, _rx) = mpsc::channel(8);
+        b.start(tx, 16000, 16000);
+        b.push(vec![9.0; 6]);
+        assert_eq!(b.stop(Some(4)), [9.0; 6], "the cancelled take, once");
+        let (tx, mut rx) = mpsc::channel(8);
+        assert_eq!(b.start(tx, 16000, 16000), 0, "no pre-roll right away");
+        assert!(rx.try_recv().is_err());
+        b.push(vec![9.0; 2]);
+        b.stop(Some(4));
+        b.push(vec![1.0, 2.0]);
+        let (tx, mut rx) = mpsc::channel(8);
+        assert_eq!(b.start(tx, 16000, 16000), 2);
+        assert_eq!(rx.try_recv().unwrap(), [1.0, 2.0], "only what came after");
+    }
+
     #[test]
     fn warm_ring_with_zero_pre_roll_retains_nothing() {
         let mut b = CaptureBuffer::Closed;
