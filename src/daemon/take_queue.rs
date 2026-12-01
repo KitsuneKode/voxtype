@@ -383,7 +383,12 @@ impl Inputs {
                 Input::Key(HotkeyEvent::Cancel) => {
                     if active.is_none() {
                         if let Some(take) = queue.cancel_latest() {
-                            report_cancelled(&config, &take.options);
+                            report_cancelled(
+                                &config,
+                                &take.options,
+                                take.identity.as_ref(),
+                                take.no_osd,
+                            );
                             keep_cancelled(&config, take.pressed().to_vec()).await;
                         }
                         continue;
@@ -421,6 +426,14 @@ impl Inputs {
             };
             if let Some((model, profile, external)) = start {
                 let identity = TakeIdentity::capture(&queue.dir);
+                // As a primary take does: Shuush's cleanup then doesn't keep
+                // this take's text back when the focus has moved on by the
+                // time it is delivered, which a queued take's usually has.
+                if config.output.take_window {
+                    if let Some(take) = &identity {
+                        take.mark_take_window();
+                    }
+                }
                 let waiting = lock(&queue.order).waiting.len();
                 if waiting >= MAX_WAITING {
                     tracing::warn!(
@@ -447,7 +460,7 @@ impl Inputs {
                 let older_cancel =
                     queue.start_recording(request.as_ref().and_then(|r| r.issued_at));
                 if let Some(take) = older_cancel {
-                    report_cancelled(&config, &take.options);
+                    report_cancelled(&config, &take.options, take.identity.as_ref(), take.no_osd);
                     keep_cancelled(&config, take.pressed().to_vec()).await;
                 }
                 if external {
@@ -568,7 +581,7 @@ impl Inputs {
                 options.profile = options.profile.or(r.profile);
                 if cancelled || queue.dir.join("cancel").exists() {
                     services.play(SoundEvent::Cancelled);
-                    report_cancelled(&config, &options);
+                    report_cancelled(&config, &options, r.identity.as_ref(), r.no_osd);
                     queue.change(|q| {
                         acknowledge_queue_cancel(&queue.dir);
                         q.recording = false;
@@ -599,7 +612,7 @@ impl Inputs {
                     )
                     .await;
                 } else {
-                    report_cancelled(&config, &options);
+                    report_cancelled(&config, &options, r.identity.as_ref(), r.no_osd);
                     queue.change(|q| q.recording = false);
                 }
                 if r.external {
@@ -629,8 +642,31 @@ async fn keep_cancelled(config: &Config, pressed: Vec<f32>) {
     .await;
 }
 
-fn report_cancelled(config: &Config, options: &Overrides) {
+/// A queued take that ends without text says so where a primary take
+/// does: its `--file` sidecar, and, for a take with an id, the OSD outcome
+/// under that id (a frontend following another take ignores it).
+fn report_cancelled(
+    config: &Config,
+    options: &Overrides,
+    identity: Option<&TakeIdentity>,
+    no_osd: bool,
+) {
     report_outcome(config, options, TranscriptOutcome::empty());
+    if let Some(take) = identity {
+        let now = osd::session::now_unix_ms();
+        osd::session::write_outcome(
+            &Config::runtime_dir(),
+            &osd::session::OsdOutcome {
+                outcome: osd::session::OutcomeKind::Cancelled.for_identified_take(),
+                take_id: Some(take.id.clone()),
+                session_started_at_ms: now,
+                suppressed: no_osd,
+                chars: 0,
+                limit_reached: false,
+                at_ms: now,
+            },
+        );
+    }
 }
 fn report_outcome(config: &Config, options: &Overrides, outcome: TranscriptOutcome) {
     let out = apply_output_override(&config.output, options.output.clone());

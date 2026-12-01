@@ -627,3 +627,236 @@ async fn a_failed_final_pass_with_nothing_streamed_keeps_the_audio() {
     );
     assert!(entries[0].audio_ref.is_some());
 }
+
+// Queued takes with `[output] take_window`.
+
+/// Shuush's toggle at a key-down: take `id` starts in window `0x<id>`.
+fn shuush_starts(id: &str) {
+    let runtime = Config::runtime_dir();
+    let dir = runtime.join("takes").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("target_window"),
+        format!(r#"{{"address":"0x{id}","pid":{id}}}"#),
+    )
+    .unwrap();
+    std::fs::write(runtime.join("take_id"), id).unwrap();
+}
+
+/// A stand-in Hyprland for one private case: its IPC socket answers which
+/// window has focus, which windows exist and focus requests, and a `hyprctl`
+/// on PATH answers `activewindow -j` the same. Every focus change is logged.
+/// The real compositor is never asked: the socket lives in the case's own
+/// runtime directory under a made-up signature.
+struct FakeHyprland {
+    focused: Arc<std::sync::Mutex<String>>,
+    focus_log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeHyprland {
+    fn start(root: &Path, windows: &[&str], focused: &str) -> Self {
+        use std::io::{Read, Write};
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        assert!(
+            runtime.starts_with(std::env::temp_dir()),
+            "a private runtime"
+        );
+        std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "voxtype-test");
+        let dir = runtime.join("hypr").join("voxtype-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join(".socket.sock")).unwrap();
+        let state = root.join("activewindow.json");
+        let publish = {
+            let state = state.clone();
+            // A window's pid is its address read as a number, as
+            // `shuush_starts` records it.
+            move |address: &str| {
+                let pid = u64::from_str_radix(&address[2..], 16).unwrap();
+                std::fs::write(
+                    &state,
+                    format!(r#"{{"address":"{address}","pid":{pid},"class":"test"}}"#),
+                )
+                .unwrap()
+            }
+        };
+        publish(focused);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_support::write_script(
+            &bin.join("hyprctl"),
+            // Shell builtins only: PATH holds nothing else in a private case.
+            &format!(
+                "#!/bin/sh\nIFS= read -r line < {}\nprintf '%s\\n' \"$line\"\n",
+                state.display()
+            ),
+        );
+        let me = Self {
+            focused: Arc::new(std::sync::Mutex::new(focused.to_string())),
+            focus_log: Default::default(),
+        };
+        let (current, log) = (me.focused.clone(), me.focus_log.clone());
+        let windows: Vec<String> = windows.iter().map(|w| w.to_string()).collect();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buffer = [0u8; 512];
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+                let reply = if request == "j/activewindow" {
+                    format!(r#"{{"address":"{}"}}"#, current.lock().unwrap())
+                } else if request == "j/clients" {
+                    let clients: Vec<_> = windows
+                        .iter()
+                        .map(|w| format!(r#"{{"address":"{w}","mapped":true}}"#))
+                        .collect();
+                    format!("[{}]", clients.join(","))
+                } else if let Some(at) = request.find("address:") {
+                    let address: String = request[at + 8..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    if windows.contains(&address) {
+                        *current.lock().unwrap() = address.clone();
+                        publish(&address);
+                        log.lock().unwrap().push(address);
+                        "ok".to_string()
+                    } else {
+                        "no such window".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        me
+    }
+
+    fn focus_log(&self) -> Vec<String> {
+        self.focus_log.lock().unwrap().clone()
+    }
+}
+
+/// Names a queued take by its audio: `take <first sample>`.
+struct TaggedTakes;
+impl Transcriber for TaggedTakes {
+    fn transcribe(&self, audio: &[f32]) -> TranscriptionResult {
+        Ok(format!("take {:.1}", audio[0]))
+    }
+}
+
+/// Three takes in three windows while the first is still transcribing: the
+/// second waits, the third is cancelled while it records, the fourth waits
+/// behind the second. The first finishes last of all its peers' recordings.
+/// Each delivered take goes to its own window, in take order, once; the
+/// cancelled one never; each queued take is marked as one the daemon takes
+/// to its window; and the state file says what is happening throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_takes_go_to_their_own_windows_in_order_once() {
+    const NAME: &str =
+        "daemon::tests::history_contracts::queued_takes_go_to_their_own_windows_in_order_once";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir().unwrap();
+            no_notifications(root.path());
+            // You are in another window (0x99) when the takes are delivered.
+            let hyprland =
+                FakeHyprland::start(root.path(), &["0x1", "0x2", "0x3", "0x4", "0x99"], "0x99");
+            let runtime = Config::runtime_dir();
+            std::fs::create_dir_all(&runtime).unwrap();
+            let (mut daemon, h) = QueueHarness::new(root.path(), Arc::new(TaggedTakes));
+            daemon.config.output.mode = crate::config::OutputMode::Type;
+            daemon.config.output.file_path = None;
+            daemon.config.output.take_window = true;
+            daemon.config.output.wait_for_modifier_release = false;
+            let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
+            daemon.test_deliveries = Some(deliveries.clone());
+            shuush_starts("1");
+            daemon.take = TakeIdentity::capture(&runtime);
+            let opened: Vec<_> = [0.3, 0.4, 0.5]
+                .into_iter()
+                .map(|level| {
+                    let started = opened_flag();
+                    daemon
+                        .mic
+                        .fixtures
+                        .lock()
+                        .unwrap()
+                        .push_back(Box::new(LifecycleAudio {
+                            samples: vec![level; 8000],
+                            started: started.clone(),
+                        }));
+                    started
+                })
+                .collect();
+            let task = tokio::task::spawn_local(async move { daemon.run().await });
+            let delivered = || deliveries.lock().unwrap().clone();
+            h.primary_transcribing().await;
+
+            // Take 2, in window 0x2, waits behind take 1.
+            shuush_starts("2");
+            h.press(None).await;
+            until_true(|| is_set(&opened[0]) && h.says("recording")).await;
+            assert!(runtime.join("takes/2/take_window").exists());
+            h.events.send(HotkeyEvent::Released).await.unwrap();
+            until_true(|| h.says("transcribing")).await;
+
+            // Take 3, in window 0x3, is cancelled while it records.
+            shuush_starts("3");
+            h.press(None).await;
+            until_true(|| is_set(&opened[1]) && h.says("recording")).await;
+            h.events.send(HotkeyEvent::Cancel).await.unwrap();
+            until_true(|| h.says("transcribing")).await;
+            let outcome: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(runtime.join(osd::session::OUTCOME_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(outcome["take_id"], "3");
+            assert_eq!(outcome["outcome"], "cancelled");
+
+            // Take 4, in window 0x4, waits behind take 2.
+            shuush_starts("4");
+            h.press(None).await;
+            until_true(|| is_set(&opened[2]) && h.says("recording")).await;
+            h.events.send(HotkeyEvent::Released).await.unwrap();
+            until_true(|| h.says("transcribing")).await;
+            assert!(runtime.join("takes/4/take_window").exists());
+            assert!(delivered().is_empty(), "nothing overtakes take 1");
+
+            h.release.send(()).unwrap();
+            until_true(|| delivered().len() >= 3).await;
+            until_true(|| h.says("idle")).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let got: Vec<_> = delivered()
+                .into_iter()
+                .map(|d| (d.text, d.take, d.window))
+                .collect();
+            let one = |text: &str, id: &str| {
+                (
+                    text.to_string(),
+                    Some(id.to_string()),
+                    Some(format!("0x{id}")),
+                )
+            };
+            assert_eq!(
+                got,
+                [
+                    one("First transcript", "1"),
+                    one("take 0.3", "2"),
+                    one("take 0.5", "4"),
+                ]
+            );
+            assert!(h.says("idle"));
+            assert_eq!(
+                hyprland.focus_log(),
+                ["0x1", "0x99", "0x2", "0x99", "0x4", "0x99"],
+                "each take's window is visited for its text and focus comes back"
+            );
+            task.abort();
+            let _ = task.await;
+        })
+        .await;
+}

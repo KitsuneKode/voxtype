@@ -1868,6 +1868,10 @@ pub struct Daemon {
     /// Stands in for the configured output methods in one batch delivery.
     #[cfg(test)]
     history_test_output_chain: Option<Vec<Box<dyn TextOutput>>>,
+    /// Stands in for the output methods of every batch delivery, recording
+    /// each text with the take it was delivered for.
+    #[cfg(test)]
+    test_deliveries: Option<Arc<std::sync::Mutex<Vec<TestDelivery>>>>,
     #[cfg(test)]
     history_test_eager_loop: Option<HistoryTestEagerLoop>,
     #[cfg(test)]
@@ -2221,6 +2225,8 @@ impl Daemon {
             history_test_capture: None,
             #[cfg(test)]
             history_test_output_chain: None,
+            #[cfg(test)]
+            test_deliveries: None,
             #[cfg(test)]
             history_test_eager_loop: None,
             #[cfg(test)]
@@ -8417,7 +8423,12 @@ impl Daemon {
                     #[cfg(test)]
                     let mut output_chain = match self.history_test_output_chain.take() {
                         Some(chain) => chain,
-                        None => output::create_output_chain(chain_config),
+                        None => match &self.test_deliveries {
+                            Some(log) => {
+                                vec![Box::new(TestDeliveries(log.clone())) as Box<dyn TextOutput>]
+                            }
+                            None => output::create_output_chain(chain_config),
+                        },
                     };
                     #[cfg(not(test))]
                     let mut output_chain = output::create_output_chain(chain_config);
@@ -10319,6 +10330,47 @@ impl Daemon {
         // tracing output above is already out; anything that starts buffering
         // daemon output has to flush before reaching here.
         unsafe { libc::_exit(i32::from(intake_died)) };
+    }
+}
+
+/// One delivery a test observed: the text, and the id and window of the
+/// take it was delivered for.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct TestDelivery {
+    text: String,
+    take: Option<String>,
+    window: Option<String>,
+}
+
+#[cfg(test)]
+struct TestDeliveries(Arc<std::sync::Mutex<Vec<TestDelivery>>>);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl TextOutput for TestDeliveries {
+    async fn output(&self, text: &str) -> std::result::Result<(), crate::error::OutputError> {
+        let take = output::take::DELIVERY_TAKE
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        self.0.lock().unwrap().push(TestDelivery {
+            text: text.to_string(),
+            take: take.as_ref().map(|t| t.id.clone()),
+            window: take
+                .as_ref()
+                .and_then(|t| t.target_address().map(str::to_owned)),
+        });
+        Ok(())
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+    fn inserts_directly(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "test"
     }
 }
 
