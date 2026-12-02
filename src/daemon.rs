@@ -8509,6 +8509,12 @@ impl Daemon {
                         ),
                     };
 
+                    // A field that came back owing what it kept of the live
+                    // words says so first: no text lands after them, typed,
+                    // pasted or committed.
+                    if let Some(preedit) = self.preedit.as_ref().filter(|_| !window_closed) {
+                        preedit.settle(output::preedit::SETTLE).await;
+                    }
                     let (mut report, mut delivery) = output::take::DELIVERY_TAKE
                         .scope(
                             self.take.clone().filter(|_| !window_closed),

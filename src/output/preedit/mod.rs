@@ -24,7 +24,7 @@ use state::{Event, Ime, Owner, Request};
 
 use super::TextOutput;
 use crate::error::OutputError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -109,6 +109,13 @@ pub struct Shared {
     pub ready_owner: Mutex<Option<Owner>>,
     /// Windows whose fields took the input method lately (newest last).
     pub windows_seen: Mutex<Vec<String>>,
+    /// The take's field came back and has not yet said what it kept of the
+    /// take's words: a delivery waits for it (see [`PreeditHandle::settle`]).
+    pub settling: AtomicBool,
+    /// Times the take's field lost the input method during the take.
+    pub focus_losses: AtomicU32,
+    /// Times words a field kept were removed during the take.
+    pub kept_removed: AtomicU32,
     /// Signalled whenever the two above may have changed.
     pub changed: tokio::sync::Notify,
     /// The backend thread is running.
@@ -312,6 +319,49 @@ impl PreeditHandle {
         tokio::time::timeout(limit, wait).await.is_ok()
     }
 
+    /// Wait, at most `limit`, while the take's field has come back but not
+    /// yet said what it kept of the live words, so the text never lands
+    /// after them. Returns at once when nothing is owed.
+    pub async fn settle(&self, limit: Duration) -> bool {
+        let shared = {
+            let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+            match backend.as_ref() {
+                Some(b) => b.shared.clone(),
+                None => return true,
+            }
+        };
+        let wait = async {
+            loop {
+                let changed = shared.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !shared.settling.load(Ordering::Acquire) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let settled = tokio::time::timeout(limit, wait).await.is_ok();
+        if !settled {
+            tracing::warn!(
+                ms = limit.as_millis() as u64,
+                "Dictation preedit: the field did not say what it kept in time; delivering anyway"
+            );
+        }
+        settled
+    }
+
+    /// This take's (focus losses, kept words removed) in its field.
+    pub fn focus_counts(&self) -> (u32, u32) {
+        let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend.as_ref().map_or((0, 0), |b| {
+            (
+                b.shared.focus_losses.load(Ordering::Acquire),
+                b.shared.kept_removed.load(Ordering::Acquire),
+            )
+        })
+    }
+
     /// Whether a field of the take's window took the input method during
     /// this take (a terminal never does).
     pub fn target_seen(&self) -> bool {
@@ -486,6 +536,8 @@ impl Driver {
                 }
                 self.live = Some(start);
                 self.shared.target_seen.store(false, Ordering::Release);
+                self.shared.focus_losses.store(0, Ordering::Release);
+                self.shared.kept_removed.store(0, Ordering::Release);
                 Ack::None
             }
             Cmd::Set(text) => {
@@ -562,7 +614,10 @@ impl Driver {
         }
         let unavailable = event == Event::Unavailable;
         if event == Event::Done && ime.activating() {
-            ime.place((self.place)());
+            let owner = (self.place)();
+            // A window address, "panel" or unknown: never the field's text.
+            tracing::debug!(?owner, "Input method activated by");
+            ime.place(owner);
         }
         sink.send(ime.on_event(event));
         if unavailable {
@@ -616,6 +671,13 @@ impl Driver {
         }
         let ready = self.ime.as_ref().is_some_and(Ime::ready);
         self.shared.ready.store(ready, Ordering::Release);
+        let settling = self.ime.as_ref().is_some_and(Ime::settling);
+        self.shared.settling.store(settling, Ordering::Release);
+        if self.live.is_some() {
+            let (losses, removed) = self.ime.as_ref().map_or((0, 0), Ime::focus_counts);
+            self.shared.focus_losses.store(losses, Ordering::Release);
+            self.shared.kept_removed.store(removed, Ordering::Release);
+        }
         *self
             .shared
             .ready_owner
@@ -624,7 +686,9 @@ impl Driver {
             self.ime.as_ref().and_then(Ime::ready_owner).cloned();
         self.shared.changed.notify_waiters();
         if let Some(record) = &mut self.record {
-            let in_field = active
+            // Words the field is not showing yet (it still owes what it
+            // kept) are the pill's: never nowhere.
+            let in_field = self.ime.as_ref().is_some_and(Ime::words_in_field)
                 && self.live.as_ref().is_some_and(|t| t.shows)
                 && !self.ime.as_ref().is_some_and(Ime::sensitive);
             record.publish(self.live.as_ref(), in_field);
@@ -727,12 +791,18 @@ impl PreeditOutput {
     }
 
     async fn commit(&self, text: &str) -> CommitOutcome {
+        self.handle.settle(SETTLE).await;
         match &self.window {
             Some(w) => self.handle.commit_to(text, w).await,
             None => self.handle.commit(text).await,
         }
     }
 }
+
+/// How long a delivery waits for a field that came back to say what it kept
+/// of the live words: it answers within a frame or two, and one that never
+/// does must not hold the text.
+pub const SETTLE: Duration = Duration::from_millis(400);
 
 /// Text the input method commits as is. Newlines and other control
 /// characters mean key presses to the typing drivers (Enter, Shift+Enter
@@ -1596,5 +1666,81 @@ mod tests {
         assert!(!dir.path().join("live_in_field").exists());
         record.publish(None, false);
         assert_eq!(read()["words"], "none");
+    }
+
+    fn field_says(fake: &Fake, before: &str) {
+        fake.event(Event::Surrounding {
+            text: before.to_string(),
+            cursor: before.len() as u32,
+        });
+        fake.event(Event::Done);
+    }
+
+    /// The 19:33 take at the driver: while the field that came back still
+    /// owes what it kept, the live record gives the words to the pill (they
+    /// were shown nowhere), and the final commit waits for the field's
+    /// answer, so it lands after the kept words are gone.
+    #[tokio::test]
+    async fn a_field_owing_kept_words_gives_them_to_the_pill_and_holds_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new(true, true);
+        fake.driver.lock().unwrap().0.publish_to(dir.path().to_path_buf());
+        let words = || -> String {
+            let raw = std::fs::read_to_string(dir.path().join("take_live.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            v["words"].as_str().unwrap().to_string()
+        };
+        fake.begin_for("0xa");
+        fake.settle().await;
+        *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+        fake.event(Event::Activate);
+        field_says(&fake, "");
+        fake.handle.set("hello");
+        fake.settle().await;
+        assert_eq!(words(), "field");
+
+        // A screenshot: Chromium keeps "hello", then the field is back with
+        // no text reported.
+        fake.unfocus();
+        assert_eq!(words(), "pill");
+        fake.focus_in("0xa");
+        assert!(fake.log().iter().any(|l| l == &format!("preedit:{}", state::PROBE)));
+        assert_eq!(words(), "pill", "the words were shown nowhere");
+
+        let handle = fake.handle.clone();
+        let out = PreeditOutput::new(handle, &crate::config::OutputConfig::default());
+        let delivery = tokio::spawn(async move { out.output("Hello.").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !fake.log().iter().any(|l| l.starts_with("commit_string")),
+            "committed before the field said what it kept"
+        );
+        field_says(&fake, "hello");
+        assert_eq!(words(), "field");
+        delivery.await.unwrap().unwrap();
+        let log = fake.log();
+        let deleted = log.iter().position(|l| l == "delete_before:5").expect("kept words removed");
+        let committed = log
+            .iter()
+            .position(|l| l == "commit_string:Hello.")
+            .expect("the text went in");
+        assert!(deleted < committed, "{log:?}");
+        assert_eq!(fake.handle.focus_counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn settling_returns_at_once_when_nothing_is_owed_and_gives_up_in_time() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        assert!(fake.handle.settle(Duration::from_secs(5)).await);
+        *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+        fake.event(Event::Activate);
+        field_says(&fake, "");
+        fake.handle.set("hello");
+        fake.settle().await;
+        fake.unfocus();
+        fake.focus_in("0xa");
+        assert!(!fake.handle.settle(Duration::from_millis(20)).await);
     }
 }

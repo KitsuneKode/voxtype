@@ -18,6 +18,13 @@ pub const MAX_STRING_BYTES: usize = 3900;
 /// moves every dozen words or so, not on every update.
 pub const PREEDIT_TAIL_BYTES: usize = 240;
 
+/// The preedit shown to a field that came back to us still owing what it
+/// kept of our words: one zero-width space, invisible. Chromium reports its
+/// text only when its composition changes (an empty commit gets no answer
+/// from the Electron build T3 Code runs), so the binding shows this to make
+/// the field say what it holds, removes what it kept, then shows the words.
+pub const PROBE: &str = "\u{200B}";
+
 /// A compositor event, already reduced to what the model cares about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -65,6 +72,9 @@ struct Lost {
     owner: Owner,
     words: String,
     base: Option<String>,
+    /// The field also lost us while showing [`PROBE`] after these words:
+    /// it may hold that as well.
+    probe: bool,
 }
 
 /// Which window an activating field belongs to, as the compositor says at
@@ -107,9 +117,17 @@ pub struct Ime {
     /// last. Chromium keeps it as typed text (on blur, a click or a page
     /// shortcut); it is removed in that window's field only.
     lost: Vec<Lost>,
-    /// Reactivated with `lost` pending and no field text yet: nothing is
-    /// shown until the field reports what it kept.
+    /// Reactivated with `lost` pending and no field text yet: nothing but
+    /// [`PROBE`] is shown until the field reports what it kept, and the
+    /// words stay in the pill meanwhile.
     awaiting_field: bool,
+    /// The field shows [`PROBE`] as its preedit.
+    probing: bool,
+    /// Times the take's field lost us during this take (a screenshot tool,
+    /// Alt+Tab, a launcher): a count for the take's diagnostics.
+    focus_losses: u32,
+    /// Times words a field kept were removed during this take.
+    kept_removed: u32,
     /// Byte offset in the daemon's text where the shown tail starts.
     tail_start: usize,
     /// This take already committed text, so later commits (live deltas,
@@ -158,6 +176,27 @@ impl Ime {
     pub fn begin_take(&mut self, target: Option<String>) {
         self.take_committed = false;
         self.target = target;
+        self.focus_losses = 0;
+        self.kept_removed = 0;
+    }
+
+    /// This take's counts: (times its field lost us, times kept words were
+    /// removed).
+    pub fn focus_counts(&self) -> (u32, u32) {
+        (self.focus_losses, self.kept_removed)
+    }
+
+    /// The take's words are showing in its field right now (the pill leaves
+    /// them out). Not while the field still owes what it kept: then they
+    /// are the pill's, so they are never nowhere.
+    pub fn words_in_field(&self) -> bool {
+        self.on_target() && !self.awaiting_field && !self.hidden
+    }
+
+    /// The take's field came back and has not yet said what it kept: a
+    /// delivery waits for it rather than land after the kept words.
+    pub fn settling(&self) -> bool {
+        self.on_target() && self.awaiting_field
     }
 
     /// An activation waits for its `done`: the window it belongs to must be
@@ -289,10 +328,15 @@ impl Ime {
             Event::Done => {
                 self.serial = self.serial.wrapping_add(1);
                 let was_active = self.active;
+                let was_here = self.on_target();
                 let reactivated = self.pending_active == Some(true);
-                self.awaiting_field = false;
+                if self.pending_surrounding.is_some() {
+                    // The field said what it holds: nothing left to wait for.
+                    self.awaiting_field = false;
+                }
                 if let Some(active) = self.pending_active.take() {
                     self.active = active;
+                    self.awaiting_field = false;
                     // A (re)activation starts the field with no preedit: it
                     // is a fresh focus, maybe a different field.
                     self.lose_shown();
@@ -314,22 +358,37 @@ impl Ime {
                 if !self.active {
                     self.surrounding = None;
                 }
-                let kept = self.take_kept();
-                // Chromium reports the field's text only after our next
-                // commit: ask with an empty one before showing anything.
+                if was_here && !self.on_target() {
+                    self.focus_losses = self.focus_losses.saturating_add(1);
+                }
+                // Chromium reports the field's text only when its
+                // composition changes: show the invisible probe and wait.
                 if reactivated
+                    && !self.hidden
                     && self
                         .lost_here()
                         .is_some_and(|i| self.lost[i].base.is_some())
                     && self.raw_field().is_none()
                 {
                     self.awaiting_field = true;
-                    return vec![Request::Commit(self.serial)];
+                    self.probing = true;
+                    return vec![Request::Preedit(PROBE.to_string()), Request::Commit(self.serial)];
                 }
+                if self.awaiting_field {
+                    return Vec::new();
+                }
+                let kept = self.take_kept();
+                let probed = std::mem::take(&mut self.probing);
                 let mut requests = self.sync();
                 if let Some(len) = kept {
                     requests.retain(|r| !matches!(r, Request::Commit(_)));
                     requests.insert(0, Request::DeleteBefore(len));
+                    requests.push(Request::Commit(self.serial));
+                }
+                // The probe goes, whatever is shown in its place.
+                if probed && !requests.iter().any(|r| matches!(r, Request::Preedit(_))) {
+                    requests.retain(|r| !matches!(r, Request::Commit(_)));
+                    requests.push(Request::Preedit(String::new()));
                     requests.push(Request::Commit(self.serial));
                 }
                 return requests;
@@ -407,10 +466,22 @@ impl Ime {
         self.text.clear();
         self.tail_start = 0;
         self.warn_if_kept();
+        if self.probing && self.active() {
+            // The field still owes its answer; that answer still removes
+            // what it kept, but the probe goes now.
+            self.probing = false;
+            return vec![Request::Preedit(String::new()), Request::Commit(self.serial)];
+        }
         self.sync()
     }
 
     fn lose_shown(&mut self) {
+        if std::mem::take(&mut self.probing) {
+            let owner = self.owner.clone();
+            if let Some(lost) = self.lost.iter_mut().rev().find(|l| l.owner == owner) {
+                lost.probe = true;
+            }
+        }
         if !self.shown.is_empty() {
             let owner = self.owner.clone();
             self.lost.retain(|l| l.owner != owner);
@@ -418,6 +489,7 @@ impl Ime {
                 owner,
                 words: std::mem::take(&mut self.shown),
                 base: self.base.take(),
+                probe: false,
             });
         }
     }
@@ -445,21 +517,30 @@ impl Ime {
             return None;
         }
         let before = self.raw_field()?.0.to_string();
-        let (candidate, base) = match lost {
-            Some(i) => (self.lost[i].words.as_str(), self.lost[i].base.as_deref()),
-            None => (self.shown.as_str(), self.base.as_deref()),
+        let kept = match lost {
+            Some(i) => {
+                let l = &self.lost[i];
+                let mut candidates = vec![l.words.clone()];
+                if l.probe {
+                    candidates.insert(0, format!("{}{PROBE}", l.words));
+                    candidates.push(PROBE.to_string());
+                }
+                l.base
+                    .as_deref()
+                    .and_then(|base| kept_len(&before, base, &candidates))
+            }
+            None => self
+                .base
+                .as_deref()
+                .and_then(|base| kept_len(&before, base, std::slice::from_ref(&self.shown))),
         };
-        let kept = !candidate.is_empty()
-            && base.is_some_and(|base| {
-                before.len() == base.len() + candidate.len()
-                    && before.starts_with(base)
-                    && before.ends_with(candidate)
-            });
-        if kept {
+        if let Some(len) = kept {
             tracing::info!(
+                bytes = len,
                 "Dictation preedit: the field kept the live text as typed text; removing it"
             );
-            let len = candidate.len() as u32;
+            self.kept_removed = self.kept_removed.saturating_add(1);
+            let len = len as u32;
             if let Some(i) = lost {
                 let gone = self.lost.remove(i);
                 if self.here() {
@@ -515,10 +596,12 @@ impl Ime {
             requests.push(Request::CommitString(chunk.to_string()));
             requests.push(Request::Commit(self.serial));
         }
-        if first && !self.shown.is_empty() {
+        if first && (!self.shown.is_empty() || self.probing) {
             requests.push(Request::Preedit(String::new()));
             requests.push(Request::Commit(self.serial));
         }
+        self.probing = false;
+        self.awaiting_field = false;
         self.text.clear();
         self.tail_start = 0;
         self.shown.clear();
@@ -548,6 +631,19 @@ impl Ime {
             Request::Commit(self.serial),
         ]
     }
+}
+
+/// The byte length of what follows `base` in `before`, when that is exactly
+/// one of `candidates`: words the field kept of ours, and nothing typed
+/// besides. A no-break space counts as a space (a contenteditable field turns
+/// a space at an edge into one).
+fn kept_len(before: &str, base: &str, candidates: &[String]) -> Option<usize> {
+    let rest = before.strip_prefix(base)?;
+    let norm = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    candidates
+        .iter()
+        .any(|c| !c.is_empty() && rest.chars().map(norm).eq(c.chars().map(norm)))
+        .then_some(rest.len())
 }
 
 /// `text` in pieces of at most [`MAX_STRING_BYTES`], cut at char boundaries.
@@ -818,8 +914,8 @@ mod tests {
         ime.on_event(Event::Activate);
         assert_eq!(
             ime.on_event(Event::Done),
-            vec![Request::Commit(3)],
-            "asks for the field's text without showing the preedit again"
+            preedit(PROBE, 3),
+            "asks for the field's text with the invisible probe, not the words"
         );
         assert!(ime.set(LIVE).is_empty(), "still waiting for the field");
         ime.on_event(surrounding(&format!("Done.\n\n{LIVE}")));
@@ -1208,5 +1304,277 @@ mod tests {
         assert_eq!(in_b.first(), Some(&Request::DeleteBefore(6)));
         assert!(in_b.contains(&Request::Preedit("second take".into())));
         assert!(!ime.lost_pending());
+    }
+
+    /// A Chromium (T3 Code) composer as the input method sees it: it keeps
+    /// the composition as typed text when it loses focus, reports its text
+    /// (without the composition) only when the composition changes, and
+    /// applies each commit in the protocol's order.
+    struct Chromium {
+        before: String,
+        /// The empty composer reports two bytes after the cursor ("surrounding
+        /// text len=2 cursor=0" all through the 19:33 take).
+        after: String,
+        composing: String,
+        /// Requests since the last `commit`.
+        pending: Vec<Request>,
+        /// The composition changed since the field last reported.
+        changed: bool,
+    }
+
+    impl Chromium {
+        fn new(before: &str) -> Self {
+            Self {
+                before: before.into(),
+                after: "\n\n".into(),
+                composing: String::new(),
+                pending: Vec::new(),
+                changed: false,
+            }
+        }
+
+        fn apply(&mut self, requests: Vec<Request>) {
+            for r in requests {
+                if let Request::Commit(_) = r {
+                    let mut preedit = None;
+                    let mut delete = 0;
+                    let mut commit = String::new();
+                    for p in self.pending.drain(..) {
+                        match p {
+                            Request::Preedit(t) => preedit = Some(t),
+                            Request::DeleteBefore(n) => delete = n as usize,
+                            Request::CommitString(t) => commit.push_str(&t),
+                            Request::Commit(_) => {}
+                        }
+                    }
+                    // 1. the preedit goes, 2. delete, 3. commit, 5. new preedit.
+                    // An empty commit changes nothing, and gets no answer.
+                    let was = (self.before.clone(), std::mem::take(&mut self.composing));
+                    let keep = self.before.len() - delete;
+                    assert!(self.before.is_char_boundary(keep));
+                    self.before.truncate(keep);
+                    self.before.push_str(&commit);
+                    // An unset preedit is an empty one.
+                    self.composing = preedit.unwrap_or_default();
+                    self.changed |= (self.before.clone(), self.composing.clone()) != was;
+                } else {
+                    self.pending.push(r);
+                }
+            }
+        }
+
+        /// Chromium on blur: the composition becomes typed text.
+        fn blur(&mut self) {
+            let kept = std::mem::take(&mut self.composing);
+            self.before.push_str(&kept);
+        }
+
+        /// What the field reports after a change, if anything changed.
+        fn report(&mut self) -> Option<Event> {
+            std::mem::take(&mut self.changed).then(|| Event::Surrounding {
+                text: format!("{}{}", self.before, self.after),
+                cursor: self.before.len() as u32,
+            })
+        }
+
+        /// Text a reader sees: what is typed, plus the composition.
+        fn typed(&self) -> String {
+            format!("{}{}", self.before, self.after)
+        }
+    }
+
+    /// One round trip: what the binding sent reaches the field, and the
+    /// field answers (with its text when its composition changed).
+    fn exchange(ime: &mut Ime, field: &mut Chromium, requests: Vec<Request>) {
+        let mut requests = requests;
+        while !requests.is_empty() {
+            field.apply(requests);
+            requests = match field.report() {
+                Some(text) => {
+                    ime.on_event(text);
+                    ime.on_event(Event::ContentHidden(false));
+                    ime.on_event(Event::Done)
+                }
+                None => Vec::new(),
+            };
+        }
+    }
+
+    fn come_back(ime: &mut Ime, field: &mut Chromium, window: &str) {
+        ime.on_event(Event::Activate);
+        ime.on_event(Event::ContentHidden(false));
+        ime.place(Owner::Window(window.into()));
+        let requests = ime.on_event(Event::Done);
+        exchange(ime, field, requests);
+    }
+
+    fn go_away(ime: &mut Ime, field: &mut Chromium) {
+        field.blur();
+        ime.on_event(Event::Deactivate);
+        ime.on_event(Event::ContentHidden(false));
+        assert!(ime.on_event(Event::Done).is_empty());
+    }
+
+    /// The live words of a long take: its shown tail starts with "…".
+    fn long_take(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The take of 2026-12-02 19:32:56 in T3 Code: a long take showing its
+    /// "…" tail, a screenshot mid-take (Deactivate, Activate 8 ms later, the
+    /// field reporting no text), twice, then the final pass delivered. The
+    /// field kept the tail as typed text each time; none of it may stay, the
+    /// words must be visible somewhere all along, and the text lands once.
+    #[test]
+    fn the_1933_screenshot_mid_take_leaves_no_residue_and_the_words_stay_visible() {
+        const T3: &str = "0x55d0c0a1b2c0";
+        for delivery in ["commit", "paste"] {
+            let mut field = Chromium::new("");
+            let mut ime = Ime::new();
+            ime.begin_take(Some(T3.into()));
+            // The composer activates with no text reported.
+            come_back(&mut ime, &mut field, T3);
+            for n in [3, 20, 60, 90] {
+                let requests = ime.set(&long_take(n));
+                exchange(&mut ime, &mut field, requests);
+            }
+            assert!(field.composing.starts_with('\u{2026}'), "{delivery}");
+            assert!(ime.words_in_field());
+
+            for (shot, n) in [(1, 100), (2, 110)] {
+                go_away(&mut ime, &mut field);
+                assert!(!field.before.is_empty(), "Chromium kept the tail");
+                assert!(!ime.words_in_field(), "away: the words are the pill's");
+                // Words keep coming while the screenshot tool has focus.
+                assert!(ime.set(&long_take(n)).is_empty());
+                come_back(&mut ime, &mut field, T3);
+                assert_eq!(field.before, "", "shot {shot}: residue left ({delivery})");
+                assert!(field.composing.starts_with('\u{2026}'), "shot {shot}");
+                assert!(long_take(n).ends_with(field.composing.trim_start_matches('\u{2026}')));
+                assert!(ime.words_in_field(), "back: the words are the field's");
+                assert!(ime.ready());
+            }
+            assert_eq!(ime.focus_counts(), (2, 2));
+
+            let final_text = "Word zero, word one. The final pass.";
+            match delivery {
+                "commit" => {
+                    let (outcome, requests) = ime.commit(final_text);
+                    assert_eq!(outcome, CommitOutcome::Committed);
+                    exchange(&mut ime, &mut field, requests);
+                }
+                _ => {
+                    // Paste mode: the preedit is cleared, then ctrl+v.
+                    let requests = ime.clear();
+                    exchange(&mut ime, &mut field, requests);
+                    field.before.push_str(final_text);
+                }
+            }
+            assert_eq!(field.composing, "");
+            assert_eq!(field.typed(), format!("{final_text}\n\n"), "{delivery}");
+        }
+    }
+
+    /// The same screenshot, but the field reports nothing even for the
+    /// probe: the words stay in the pill, and a delivery would know the
+    /// field is still settling.
+    #[test]
+    fn a_field_that_never_answers_keeps_the_words_in_the_pill() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set("hello there");
+        leave(&mut ime);
+        assert_eq!(activated_in(&mut ime, "0xa"), preedit(PROBE, 3));
+        assert!(ime.set("hello there again").is_empty());
+        assert!(!ime.words_in_field());
+        assert!(ime.settling());
+        assert!(!ime.ready());
+        // The take ends: the probe goes, and the field still owes its answer.
+        assert_eq!(ime.clear(), preedit("", 3));
+        assert!(ime.lost_pending());
+    }
+
+    /// Focus left again before the field answered the probe: the field may
+    /// hold the old words and the probe after them. Both go.
+    #[test]
+    fn words_and_probe_kept_by_a_second_blur_are_removed_together() {
+        let mut field = Chromium::new("Note: ");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        let requests = ime.set("first words");
+        exchange(&mut ime, &mut field, requests);
+        let requests = ime.set("first words here");
+        exchange(&mut ime, &mut field, requests);
+        go_away(&mut ime, &mut field);
+        // Back, the probe shows, and focus leaves before the field answers.
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        field.apply(ime.on_event(Event::Done));
+        field.changed = false;
+        go_away(&mut ime, &mut field);
+        assert_eq!(field.before, format!("Note: first words here{PROBE}"));
+        ime.set("first words here and more");
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "Note: ");
+        assert_eq!(field.composing, "first words here and more");
+    }
+
+    /// Text the owner typed while the words were away is theirs: the kept
+    /// words are not removed when anything else is in the field with them.
+    #[test]
+    fn kept_words_with_the_owners_typing_after_them_stay() {
+        let mut field = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        for t in ["one", "one two"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut field, requests);
+        }
+        go_away(&mut ime, &mut field);
+        field.before.push_str(" typed by hand");
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "one two typed by hand");
+        assert!(!ime.lost_pending());
+        assert!(ime.words_in_field());
+    }
+
+    /// A field that drops the composition on blur (GTK, Firefox) answers the
+    /// probe with its own text: nothing is deleted.
+    #[test]
+    fn a_field_that_dropped_the_words_loses_nothing() {
+        let mut field = Chromium::new("Mine. ");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        for t in ["one", "one two"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut field, requests);
+        }
+        field.composing.clear();
+        ime.on_event(Event::Deactivate);
+        ime.on_event(Event::Done);
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "Mine. ");
+        assert_eq!(field.composing, "one two");
+    }
+
+    /// A contenteditable field may keep a space at the edge of the words as
+    /// a no-break space: still exactly the words, and removed by its bytes.
+    #[test]
+    fn kept_words_with_a_no_break_space_are_still_removed() {
+        let mut ime = showing("Done.", "next words");
+        assert_eq!(ime.shown, " next words");
+        leave(&mut ime);
+        ime.on_event(Event::Activate);
+        let kept = "Done.\u{a0}next words";
+        ime.on_event(surrounding(kept));
+        let requests = ime.on_event(Event::Done);
+        assert_eq!(requests[0], Request::DeleteBefore(("\u{a0}next words").len() as u32));
     }
 }
