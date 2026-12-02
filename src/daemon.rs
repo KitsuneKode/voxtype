@@ -2493,8 +2493,11 @@ impl Daemon {
         let vad = self.vad.clone();
         let (dir, id) = (take.dir.clone(), take.id.clone());
         tokio::task::spawn_blocking(move || {
-            if let (Some(vad), Some(audio)) = (vad, counts.audio.take()) {
-                counts.speech_secs = vad.detect(&audio).ok().map(|r| r.speech_duration_secs);
+            if let (Some(vad), Some((audio, from))) = (vad, counts.audio.take()) {
+                counts.speech_secs = vad
+                    .detect(&audio[from.min(audio.len())..])
+                    .ok()
+                    .map(|r| r.speech_duration_secs);
             }
             if let Err(e) = crate::take_counts::record(&dir, &id, &counts) {
                 tracing::debug!("Could not write the take's counts: {e}");
@@ -3755,7 +3758,7 @@ impl Daemon {
         let prefix = self.pre_roll_samples.min(audio.len());
         self.note_take_counts(|c| {
             c.audio_secs = (rate > 0).then(|| (audio.len() - prefix) as f32 / rate as f32);
-            c.audio = Some(Arc::new(audio[prefix..].to_vec()));
+            c.audio = Some((audio.clone(), prefix));
         });
         let key = self.recent_take_key();
         if !self.take_audio_may_be_kept() {

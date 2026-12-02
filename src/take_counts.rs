@@ -27,9 +27,10 @@ pub struct TakeCounts {
     pub focus_changes: Option<u32>,
     /// Times live words a field kept were removed.
     pub kept_words_removed: Option<u32>,
-    /// The take's audio, for `speech_secs`; never written.
+    /// The take's audio and where its key went down, for `speech_secs`;
+    /// never written.
     #[serde(skip)]
-    pub audio: Option<Arc<Vec<f32>>>,
+    pub audio: Option<(Arc<Vec<f32>>, usize)>,
 }
 
 /// CLOCK_MONOTONIC in milliseconds, the clock `timing.jsonl` uses.
@@ -89,7 +90,7 @@ mod tests {
             speech_secs: Some(51.5),
             focus_changes: Some(2),
             kept_words_removed: Some(2),
-            audio: Some(Arc::new(vec![0.5; 16])),
+            audio: Some((Arc::new(vec![0.5; 16]), 4)),
         };
         record(dir.path(), "7", &counts).unwrap();
         let raw = std::fs::read_to_string(dir.path().join("timing.jsonl")).unwrap();
