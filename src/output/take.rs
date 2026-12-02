@@ -10,6 +10,8 @@ pub(crate) struct TakeIdentity {
     pub id: String,
     pub dir: PathBuf,
     target: Option<(String, Option<u64>)>,
+    /// The target window's class, as Shuush's toggle recorded it.
+    target_class: Option<String>,
     private_at_start: bool,
 }
 
@@ -34,6 +36,12 @@ impl TakeIdentity {
         let window: Option<serde_json::Value> = fs::read(dir.join("target_window"))
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok());
+        let target_class = window
+            .as_ref()
+            .and_then(|w| w["class"].as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
         let target = window.and_then(|w| {
             let address = w["address"].as_str()?.trim();
             if address.is_empty() || address == "0x0" {
@@ -53,6 +61,7 @@ impl TakeIdentity {
             id: id.to_owned(),
             dir,
             target,
+            target_class,
             private_at_start,
         })
     }
@@ -63,6 +72,15 @@ impl TakeIdentity {
             let _ = fs::write(self.dir.join("take_window"), b"1");
         }
     }
+    /// The take started in a terminal: live words go to the pill there, not
+    /// into the prompt as a preedit, where the shell's own line editing
+    /// (autosuggestions, highlighting) draws over and around them.
+    pub fn target_is_terminal(&self) -> bool {
+        self.target_class
+            .as_deref()
+            .is_some_and(crate::output::active_window::is_terminal_class)
+    }
+
     /// The take's window, by its compositor address.
     pub fn target_address(&self) -> Option<&str> {
         self.target.as_ref().map(|(address, _)| address.as_str())
@@ -165,6 +183,30 @@ mod tests {
         .unwrap();
         if private {
             fs::write(dir.join("pp_private"), "").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_take_in_a_terminal_knows_it_from_its_window_class() {
+        let runtime = tempfile::tempdir().unwrap();
+        for (id, class, terminal) in [
+            ("1", Some("com.mitchellh.ghostty"), true),
+            ("2", Some("kitty"), true),
+            ("3", Some("float-term"), true),
+            ("4", Some("com.t3tools.t3code"), false),
+            ("5", None, false),
+        ] {
+            let dir = runtime.path().join("takes").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(runtime.path().join("take_id"), id).unwrap();
+            let class = class.map_or(String::new(), |c| format!(r#","class":"{c}""#));
+            fs::write(
+                dir.join("target_window"),
+                format!(r#"{{"address":"0x{id}","pid":{id}{class}}}"#),
+            )
+            .unwrap();
+            let take = TakeIdentity::capture(runtime.path()).unwrap();
+            assert_eq!(take.target_is_terminal(), terminal, "take {id}");
         }
     }
 

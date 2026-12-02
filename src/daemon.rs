@@ -3102,7 +3102,13 @@ impl Daemon {
                 take: self.take.as_ref().map(|t| t.id.clone()),
                 shows,
             };
-            if self.config.output.preedit && defer_commit && file_output_path.is_none() && typed {
+            let in_terminal = self.take.as_ref().is_some_and(|t| t.target_is_terminal());
+            if self.config.output.preedit
+                && !in_terminal
+                && defer_commit
+                && file_output_path.is_none()
+                && typed
+            {
                 preedit.begin_take(start(true));
                 self.preedit_take = true;
             } else if self.config.output.read_field && file_output_path.is_none() && typed {
