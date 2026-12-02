@@ -22,9 +22,14 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const MAX_SPAN_WORDS: usize = 4;
-/// Terms past this are ignored (with a warning); each adds string
-/// comparisons per span, and only the plausible ones reach the model.
+/// The owner's own terms (vocabulary and corrections) past this are ignored
+/// (with a warning); each adds string comparisons per span, and only the
+/// plausible ones reach the model.
 const MAX_TERMS: usize = 128;
+/// A recording profile's terms have their own budget on top, so a long
+/// profile list (a terminal's command and file names) can never push the
+/// owner's learned corrections out.
+const MAX_PROFILE_TERMS: usize = 64;
 const WORD_MARK: char = '\u{2581}';
 /// One-word spans never rescored unless a corrections row names them: with
 /// "Theo" in the vocabulary, every "the" would otherwise be a candidate.
@@ -82,11 +87,17 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
     let mut terms: Vec<Term> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut skipped = 0usize;
-    let mut add = |text: &str, alias: Option<&str>| {
+    let (mut profile_count, mut own_count) = (0usize, 0usize);
+    let mut add = |text: &str, alias: Option<&str>, profile: bool| {
         let text = text.trim();
+        let (count, cap) = if profile {
+            (&mut profile_count, MAX_PROFILE_TERMS)
+        } else {
+            (&mut own_count, MAX_TERMS)
+        };
         let index = match index_of.get(text) {
             Some(&i) => i,
-            None if terms.len() >= MAX_TERMS => {
+            None if *count >= cap => {
                 skipped += 1;
                 return;
             }
@@ -94,6 +105,7 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
                 let Some(term) = Term::new(text) else { return };
                 index_of.insert(term.text.clone(), terms.len());
                 terms.push(term);
+                *count += 1;
                 terms.len() - 1
             }
         };
@@ -111,22 +123,23 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
             .collect::<Vec<_>>()
     };
     for term in extra {
-        add(term, None);
+        add(term, None, true);
     }
     for line in lines(vocabulary) {
-        add(&line, None);
+        add(&line, None, false);
     }
     for line in lines(corrections) {
         let mut cols = line.split('\t');
         if let (Some(heard), Some(meant)) = (cols.next(), cols.next()) {
-            add(meant, Some(heard));
+            add(meant, Some(heard), false);
         }
     }
     if skipped > 0 {
         tracing::warn!(
-            "Parakeet vocabulary: {} more terms past the first {} ignored",
+            "Parakeet vocabulary: {} more terms ignored (the owner's past {}, a profile's past {})",
             skipped,
-            MAX_TERMS
+            MAX_TERMS,
+            MAX_PROFILE_TERMS
         );
     }
     terms
@@ -717,9 +730,30 @@ mod tests {
     fn profile_terms_come_first_and_survive_the_cap() {
         let vocab: String = (0..MAX_TERMS).map(|i| format!("Term{i}\n")).collect();
         let terms = parse_terms(&vocab, "", &["next window".into(), "Zen".into()]);
-        assert_eq!(terms.len(), MAX_TERMS);
+        assert_eq!(terms.len(), MAX_TERMS + 2);
         assert_eq!(terms[0].text, "next window");
         assert_eq!(terms[1].text, "Zen");
+    }
+
+    #[test]
+    fn a_long_profile_list_never_pushes_out_the_owners_corrections() {
+        let profile: Vec<String> = (0..80).map(|i| format!("command{i}")).collect();
+        let vocab: String = (0..68).map(|i| format!("Name{i}\n")).collect();
+        let corrections: String = (0..43)
+            .map(|i| format!("heard{i}\tMeant{i}\tu\t1\n"))
+            .collect();
+        let terms = parse_terms(&vocab, &corrections, &profile);
+        let names: Vec<&str> = terms.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("command")).count(),
+            MAX_PROFILE_TERMS
+        );
+        assert_eq!(names.iter().filter(|n| n.starts_with("Name")).count(), 68);
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("Meant")).count(),
+            43,
+            "every learned correction is kept"
+        );
     }
 
     #[test]

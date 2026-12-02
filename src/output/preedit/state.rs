@@ -472,7 +472,10 @@ impl Ime {
         }
         if let Some(i) = lost {
             // Dropped, or another field of the same window: it starts over
-            // from here.
+            // from here. Said, so every "may have kept it" has its answer.
+            tracing::info!(
+                "Dictation preedit: the field did not keep the live text; nothing to remove"
+            );
             self.lost.remove(i);
             if self.here() {
                 self.base = Some(before);

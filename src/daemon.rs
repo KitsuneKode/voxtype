@@ -3688,7 +3688,9 @@ impl Daemon {
     /// A take already known to be private is not written, and the last
     /// take's file is removed instead, so a replay never plays it.
     fn save_last_take(&self, audio: Arc<Vec<f32>>) -> tokio::task::JoinHandle<()> {
-        if self.take_is_private() {
+        // The same fail-closed rule as a failed take's audio: a field not yet
+        // known to be safe (or a sensitive one) leaves no replay file either.
+        if !self.take_audio_may_be_kept() {
             let runtime = Config::runtime_dir();
             return tokio::task::spawn_blocking(move || remove_last_take(&runtime));
         }
@@ -3704,13 +3706,11 @@ impl Daemon {
         if samples.is_empty() || sample_rate == 0 {
             return;
         }
-        let Some(base) = std::env::var_os("XDG_RUNTIME_DIR") else {
-            return;
-        };
-        if base.is_empty() {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|b| b.is_empty()) {
             return;
         }
-        let dir = PathBuf::from(base).join("voxtype");
+        // Config::runtime_dir(): the live session's folder, or a test's own.
+        let dir = Config::runtime_dir();
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
@@ -10669,6 +10669,28 @@ while True:
             fs::write(dir.join("privacy"), v).unwrap();
         }
         TakeIdentity::capture(runtime).unwrap()
+    }
+
+    /// A finished take's replay file follows the same rule as a failed one's:
+    /// over a field not known to be safe it is never written.
+    #[tokio::test]
+    async fn a_take_over_an_unknown_field_leaves_no_replay_file() {
+        let rt = Config::runtime_dir();
+        fs::create_dir_all(&rt).unwrap();
+        let mut daemon = Daemon::new(Config::default(), None);
+        let audio = Arc::new(vec![0.1f32; 16000]);
+        let wav = rt.join("last_take.wav");
+
+        daemon.take = Some(shuush_take(&rt, "71", Some("known:atspi")));
+        daemon.save_last_take(audio.clone()).await.unwrap();
+        assert!(wav.exists(), "a known field keeps its replay file");
+
+        daemon.take = Some(shuush_take(&rt, "72", Some("unknown:no answer")));
+        daemon.save_last_take(audio).await.unwrap();
+        assert!(
+            !wav.exists(),
+            "an unknown field never does, and the last one is removed"
+        );
     }
 
     /// B4 (audit 2026-11-29): a cancelled or failed take's audio is kept for
