@@ -1684,7 +1684,11 @@ mod tests {
     async fn a_field_owing_kept_words_gives_them_to_the_pill_and_holds_the_commit() {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::new(true, true);
-        fake.driver.lock().unwrap().0.publish_to(dir.path().to_path_buf());
+        fake.driver
+            .lock()
+            .unwrap()
+            .0
+            .publish_to(dir.path().to_path_buf());
         let words = || -> String {
             let raw = std::fs::read_to_string(dir.path().join("take_live.json")).unwrap();
             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1704,7 +1708,10 @@ mod tests {
         fake.unfocus();
         assert_eq!(words(), "pill");
         fake.focus_in("0xa");
-        assert!(fake.log().iter().any(|l| l == &format!("preedit:{}", state::PROBE)));
+        assert!(fake
+            .log()
+            .iter()
+            .any(|l| l == &format!("preedit:{}", state::PROBE)));
         assert_eq!(words(), "pill", "the words were shown nowhere");
 
         let handle = fake.handle.clone();
@@ -1719,7 +1726,10 @@ mod tests {
         assert_eq!(words(), "field");
         delivery.await.unwrap().unwrap();
         let log = fake.log();
-        let deleted = log.iter().position(|l| l == "delete_before:5").expect("kept words removed");
+        let deleted = log
+            .iter()
+            .position(|l| l == "delete_before:5")
+            .expect("kept words removed");
         let committed = log
             .iter()
             .position(|l| l == "commit_string:Hello.")

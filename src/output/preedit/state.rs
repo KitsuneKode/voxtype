@@ -372,7 +372,10 @@ impl Ime {
                 {
                     self.awaiting_field = true;
                     self.probing = true;
-                    return vec![Request::Preedit(PROBE.to_string()), Request::Commit(self.serial)];
+                    return vec![
+                        Request::Preedit(PROBE.to_string()),
+                        Request::Commit(self.serial),
+                    ];
                 }
                 if self.awaiting_field {
                     return Vec::new();
@@ -470,7 +473,10 @@ impl Ime {
             // The field still owes its answer; that answer still removes
             // what it kept, but the probe goes now.
             self.probing = false;
-            return vec![Request::Preedit(String::new()), Request::Commit(self.serial)];
+            return vec![
+                Request::Preedit(String::new()),
+                Request::Commit(self.serial),
+            ];
         }
         self.sync()
     }
@@ -1575,6 +1581,9 @@ mod tests {
         let kept = "Done.\u{a0}next words";
         ime.on_event(surrounding(kept));
         let requests = ime.on_event(Event::Done);
-        assert_eq!(requests[0], Request::DeleteBefore(("\u{a0}next words").len() as u32));
+        assert_eq!(
+            requests[0],
+            Request::DeleteBefore(("\u{a0}next words").len() as u32)
+        );
     }
 }
