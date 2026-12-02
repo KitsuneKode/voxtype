@@ -99,9 +99,11 @@ pub mod model_upgrade;
 pub mod notification;
 pub mod osd;
 pub mod output;
+pub mod recent_takes;
 pub mod setup;
 pub mod state;
 pub mod status_json;
+pub mod take_counts;
 #[cfg(all(test, unix))]
 pub(crate) mod test_support;
 pub mod text;

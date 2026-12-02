@@ -1781,6 +1781,12 @@ pub struct Daemon {
     /// no session is running.
     streaming_preview: Option<TakePreview>,
     take: Option<TakeIdentity>,
+    /// The take's counts for its diagnostics (never its words), written to
+    /// its timing record once it is delivered.
+    take_counts: std::sync::Mutex<crate::take_counts::TakeCounts>,
+    /// The name the take's kept audio goes by in `recent_takes/` when it has
+    /// no take id.
+    take_key: String,
     /// Input-method preedit backend (`[output] preedit`), `None` when off.
     preedit: Option<output::preedit::PreeditHandle>,
     /// The current take shows a preedit: deliver through it, end it after.
@@ -2195,6 +2201,8 @@ impl Daemon {
             streaming_drain_pump: None,
             streaming_preview: None,
             take: None,
+            take_counts: Default::default(),
+            take_key: String::new(),
             preedit,
             preedit_take: false,
             field_take: false,
@@ -2438,7 +2446,60 @@ impl Daemon {
     /// the file again after this.
     fn forget_private_take(&self) {
         self.history_forget();
-        remove_last_take(&Config::runtime_dir());
+        let runtime = Config::runtime_dir();
+        remove_last_take(&runtime);
+        crate::recent_takes::forget(&runtime, &self.recent_take_key());
+    }
+
+    /// The name of the take's file in `recent_takes/`: its id, or the
+    /// daemon's own for a take with none.
+    fn recent_take_key(&self) -> String {
+        match &self.take {
+            Some(take) => take.id.clone(),
+            None => self.take_key.clone(),
+        }
+    }
+
+    /// A new take's counts start empty.
+    fn reset_take_counts(&mut self) {
+        *self.take_counts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        self.take_key = format!("t{ms}");
+    }
+
+    fn note_take_counts(&self, f: impl FnOnce(&mut crate::take_counts::TakeCounts)) {
+        f(&mut self.take_counts.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Write the take's counts to its timing record, with the speech the
+    /// VAD finds in its audio (on the CPU, off the delivery's path). Counts
+    /// only: no text, no audio, leaves the daemon.
+    fn write_take_counts(&self, delivered_chars: usize) {
+        let Some(take) = &self.take else {
+            return;
+        };
+        let mut counts =
+            std::mem::take(&mut *self.take_counts.lock().unwrap_or_else(|e| e.into_inner()));
+        counts.delivered_chars = Some(delivered_chars);
+        if self.preedit_take {
+            if let Some(preedit) = &self.preedit {
+                let (losses, removed) = preedit.focus_counts();
+                counts.focus_changes = Some(losses);
+                counts.kept_words_removed = Some(removed);
+            }
+        }
+        let vad = self.vad.clone();
+        let (dir, id) = (take.dir.clone(), take.id.clone());
+        tokio::task::spawn_blocking(move || {
+            if let (Some(vad), Some(audio)) = (vad, counts.audio.take()) {
+                counts.speech_secs = vad.detect(&audio).ok().map(|r| r.speech_duration_secs);
+            }
+            if let Err(e) = crate::take_counts::record(&dir, &id, &counts) {
+                tracing::debug!("Could not write the take's counts: {e}");
+            }
+        });
     }
 
     fn history_forget(&self) {
@@ -3690,29 +3751,44 @@ impl Daemon {
     fn save_last_take(&self, audio: Arc<Vec<f32>>) -> tokio::task::JoinHandle<()> {
         // The same fail-closed rule as a failed take's audio: a field not yet
         // known to be safe (or a sensitive one) leaves no replay file either.
-        if !self.take_audio_may_be_kept() {
-            let runtime = Config::runtime_dir();
-            return tokio::task::spawn_blocking(move || remove_last_take(&runtime));
-        }
         let rate = self.config.audio.sample_rate;
         let prefix = self.pre_roll_samples.min(audio.len());
-        tokio::task::spawn_blocking(move || Self::write_last_take(&audio[prefix..], rate))
+        self.note_take_counts(|c| {
+            c.audio_secs = (rate > 0).then(|| (audio.len() - prefix) as f32 / rate as f32);
+            c.audio = Some(Arc::new(audio[prefix..].to_vec()));
+        });
+        let key = self.recent_take_key();
+        if !self.take_audio_may_be_kept() {
+            let runtime = Config::runtime_dir();
+            return tokio::task::spawn_blocking(move || {
+                remove_last_take(&runtime);
+                crate::recent_takes::forget(&runtime, &key);
+            });
+        }
+        tokio::task::spawn_blocking(move || {
+            if Self::write_last_take(&audio[prefix..], rate) {
+                let runtime = Config::runtime_dir();
+                if crate::recent_takes::keep(&runtime, &key, &runtime.join("last_take.wav")) {
+                    crate::recent_takes::expire_later(runtime);
+                }
+            }
+        })
     }
 
     /// Keep the take that was just stopped, 16 kHz mono, so a bad cleanup
     /// can be replayed. Overwrites the previous one. A failure here does
     /// not affect the transcript.
-    fn write_last_take(samples: &[f32], sample_rate: u32) {
+    fn write_last_take(samples: &[f32], sample_rate: u32) -> bool {
         if samples.is_empty() || sample_rate == 0 {
-            return;
+            return false;
         }
         if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|b| b.is_empty()) {
-            return;
+            return false;
         }
         // Config::runtime_dir(): the live session's folder, or a test's own.
         let dir = Config::runtime_dir();
         if std::fs::create_dir_all(&dir).is_err() {
-            return;
+            return false;
         }
         let tmp = dir.join("last_take.wav.tmp");
         let dest = dir.join("last_take.wav");
@@ -3733,11 +3809,13 @@ impl Daemon {
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
             tracing::warn!("could not write {}", dest.display());
-            return;
+            return false;
         }
         if std::fs::rename(&tmp, &dest).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
     /// Early-stop the streaming capture: cut audio flow to the backend,
@@ -4196,6 +4274,10 @@ impl Daemon {
         if let (Some(p), Some(s)) = (preview.as_mut(), streaming_session.as_ref()) {
             p.update(&s.live_text());
             p.flush();
+        }
+        if let Some(s) = streaming_session.as_ref() {
+            let live = s.live_text().chars().count();
+            self.note_take_counts(|c| c.live_chars = Some(live));
         }
 
         // Fold any leftover `partial` in first: the sliding-window engine
@@ -7853,6 +7935,8 @@ impl Daemon {
                         text.chars().count(),
                         self.recording_engine
                     );
+                    let chars = text.chars().count();
+                    self.note_take_counts(|c| c.final_pass_chars = Some(chars));
                     tracing::debug!("Transcribed: {:?}", crate::logging::content(&text));
                     self.record_model_upgrade_success();
 
@@ -8551,6 +8635,9 @@ impl Daemon {
                     if let Some((address, back)) = &came_from {
                         output::visit::leave(address, back).await;
                     }
+                    self.write_take_counts(
+                        delivery.as_ref().map_or(0, |_| final_text.chars().count()),
+                    );
                     {
                         use crate::history::{Outcome, OutputInfo};
                         let mode = format!("{:?}", output_config.mode).to_lowercase();
@@ -9006,6 +9093,7 @@ impl Daemon {
         }
         mark_live_in_field(false);
         crate::cancelled_take::sweep();
+        crate::recent_takes::prune(&Config::runtime_dir(), std::time::SystemTime::now());
         // The GGUF worker rewrites this once it has bound a backend; a report
         // from a previous daemon must not describe this one.
         let _ =
@@ -9382,6 +9470,7 @@ impl Daemon {
                 self.drop_cpu_fallback();
                 self.frozen = None;
                 self.take = None;
+                self.reset_take_counts();
                 self.streaming_preview = None;
                 if let Some(take) = queue.next_for_delivery() {
                     tracing::debug!(sequence = take.sequence, "Processing queued dictation");
@@ -10692,11 +10781,55 @@ while True:
         assert!(wav.exists(), "a known field keeps its replay file");
 
         daemon.take = Some(shuush_take(&rt, "72", Some("unknown:no answer")));
-        daemon.save_last_take(audio).await.unwrap();
+        daemon.save_last_take(audio.clone()).await.unwrap();
         assert!(
             !wav.exists(),
             "an unknown field never does, and the last one is removed"
         );
+
+        // The last takes are kept for offline re-transcription by the same
+        // rule: the known field's take is, the unknown one's never, and a
+        // take found private later is removed.
+        let kept = |id: &str| crate::recent_takes::dir(&rt).join(format!("{id}.wav"));
+        assert!(kept("71").exists(), "a known field's take is kept");
+        assert!(!kept("72").exists(), "an unknown field's take never is");
+        daemon.take = Some(shuush_take(&rt, "73", Some("known:atspi")));
+        daemon.save_last_take(audio).await.unwrap();
+        assert!(kept("73").exists());
+        daemon.forget_private_take();
+        assert!(!kept("73").exists(), "a take found private is removed");
+        assert!(kept("71").exists(), "an earlier take stays");
+        // The take's counts know its audio length.
+        let counts = daemon.take_counts.lock().unwrap().clone();
+        assert_eq!(counts.audio_secs, Some(1.0));
+    }
+
+    /// The take's counts reach its timing record: numbers only.
+    #[tokio::test]
+    async fn a_delivered_takes_counts_reach_its_timing_record() {
+        let rt = TempDir::new().unwrap();
+        let rt = rt.path();
+        let mut daemon = Daemon::new(Config::default(), None);
+        daemon.take = Some(shuush_take(rt, "91", Some("known:atspi")));
+        daemon.note_take_counts(|c| {
+            c.live_chars = Some(190);
+            c.final_pass_chars = Some(407);
+        });
+        daemon.write_take_counts(407);
+        let record = rt.join("takes/91/timing.jsonl");
+        let mut raw = String::new();
+        for _ in 0..200 {
+            raw = fs::read_to_string(&record).unwrap_or_default();
+            if !raw.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let v: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(v["event"], "take_counts");
+        assert_eq!(v["counts"]["live_chars"], 190);
+        assert_eq!(v["counts"]["final_pass_chars"], 407);
+        assert_eq!(v["counts"]["delivered_chars"], 407);
     }
 
     /// B4 (audit 2026-11-29): a cancelled or failed take's audio is kept for
