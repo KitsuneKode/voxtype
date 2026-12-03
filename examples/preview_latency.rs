@@ -69,6 +69,25 @@ fn pair(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     out
 }
 
+/// With `BENCH_WAIT_IDLE=1`, wait until the dictation daemon is idle before
+/// each take, so a benchmark never competes with a real dictation for the
+/// GPU (`$XDG_RUNTIME_DIR/voxtype/state`).
+fn wait_idle() {
+    if std::env::var("BENCH_WAIT_IDLE").map_or(true, |v| v != "1") {
+        return;
+    }
+    let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") else { return };
+    let path = std::path::Path::new(&rt).join("voxtype/state");
+    let mut said = false;
+    while std::fs::read_to_string(&path).is_ok_and(|s| s.trim() != "idle") {
+        if !said {
+            eprintln!("waiting for the daemon to be idle");
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let config = ParakeetConfig {
@@ -107,6 +126,7 @@ fn main() {
         }
     }
     for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+        wait_idle();
         let take: serde_json::Value = serde_json::from_str(line).expect("take");
         let audio = read_wav(take["wav"].as_str().expect("wav"));
         let end = take["speech_end"].as_f64().expect("speech_end") + 0.8;
