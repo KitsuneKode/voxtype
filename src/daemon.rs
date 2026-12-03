@@ -2560,9 +2560,12 @@ impl Daemon {
         }
         if let Some(preedit) = &self.preedit {
             let (losses, removed) = preedit.focus_counts();
+            let (field_changes, left) = preedit.field_counts();
             self.note_take_counts(|c| {
                 c.focus_changes = Some(losses);
                 c.kept_words_removed = Some(removed);
+                c.field_changes = Some(field_changes);
+                c.kept_words_left = Some(left);
             });
         }
     }

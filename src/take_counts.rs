@@ -205,6 +205,12 @@ pub struct TakeCounts {
     pub focus_changes: Option<u32>,
     /// Times live words a field kept were removed.
     pub kept_words_removed: Option<u32>,
+    /// Times another field of the take's window took the focus mid-take
+    /// (another composer): from then on the live words stayed in the pill.
+    pub field_changes: Option<u32>,
+    /// Fields so left holding live words that were not removed (the owner
+    /// did not go back to them during the take).
+    pub kept_words_left: Option<u32>,
     /// The take's audio and where its key went down, for `speech_secs`;
     /// never written.
     #[serde(skip)]
@@ -344,6 +350,8 @@ mod tests {
             speech_secs: Some(51.5),
             focus_changes: Some(2),
             kept_words_removed: Some(2),
+            field_changes: Some(1),
+            kept_words_left: Some(0),
             audio: Some((Arc::new(vec![0.5; 16]), 4)),
             outcome: Some(Outcome::Delivered),
             delivery: Some(Delivery {
@@ -376,6 +384,8 @@ mod tests {
         assert_eq!(c["live_chars"], 380);
         assert_eq!(c["acknowledged_chars"], 408);
         assert_eq!(c["focus_changes"], 2);
+        assert_eq!(c["field_changes"], 1);
+        assert_eq!(c["kept_words_left"], 0);
         let s = v["stages_ms"].as_object().unwrap();
         assert!(s.values().all(|x| x.is_number()), "{s:?}");
         assert_eq!(s["stop_to_transcript_ms"], 4150);

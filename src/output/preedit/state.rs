@@ -140,10 +140,22 @@ struct Lost {
     /// The field came back and did not answer the probe in time: its words
     /// show again, and what it kept is removed if it reports later.
     unanswered: bool,
+    /// Another field of the same window took the focus from it (switching
+    /// threads in T3 Code: one composer, then another). Its words are still
+    /// tracked, and removed only from a field that, the first time it reports
+    /// after it takes the focus again, shows exactly `base` and them.
+    stranded: bool,
 }
 
 /// Candidates a [`Lost`] keeps at most (each loss before an answer adds some).
 const MAX_KEPT: usize = 32;
+
+/// Fields left holding a take's words that the binding keeps track of at
+/// most, all windows together.
+const MAX_LOST: usize = 8;
+
+/// Windows remembered as keeping live words on a focus loss (Chromium).
+const MAX_KEEPERS: usize = 16;
 
 /// A removal of kept words just sent: the field's text before the cursor as
 /// it was reported then.
@@ -232,6 +244,22 @@ pub struct Ime {
     next_send: Option<std::time::Instant>,
     /// The last removal of kept words, until the field shows it applied.
     removal: Option<Removal>,
+    /// The next report is the field's first since it took the focus: the
+    /// only one that may show words a [`Lost::stranded`] field kept. Later
+    /// reports come from a field the owner is using; text in them is theirs.
+    fresh: bool,
+    /// Another field of the take's window took over during this take: live
+    /// text stays in the pill for the rest of it, so no further field is left
+    /// holding words.
+    field_changed: bool,
+    /// Times that happened during this take.
+    field_changes: u32,
+    /// Times the words such a field kept were removed when it came back.
+    stranded_removed: u32,
+    /// Windows whose fields were seen to keep live words as typed text when
+    /// they lost the focus. Such a field that comes back showing only its old
+    /// text did not drop the words: it is another field.
+    keepers: Vec<String>,
 }
 
 /// Characters after which dictated text starts without a space: opening
@@ -317,6 +345,17 @@ impl Ime {
             return;
         }
         self.ended = true;
+        // The take's text went into some field of a window whose other field
+        // holds words of ours: that text could read exactly like them, so they
+        // are not looked for any more.
+        let stranded = self.lost.iter().filter(|l| l.stranded).count();
+        if stranded > 0 {
+            tracing::info!(
+                fields = stranded,
+                "Dictation preedit: a field another field of the window took over from may still hold live words; they are left as they are"
+            );
+            self.lost.retain(|l| !l.stranded);
+        }
         if std::mem::take(&mut self.awaiting_field) {
             self.probe_deadline = None;
             if let Some(i) = self.lost_here() {
@@ -411,6 +450,9 @@ impl Ime {
         self.kept_removed = 0;
         self.receipt = Receipt::Unknown;
         self.awaited = None;
+        self.field_changed = false;
+        self.field_changes = 0;
+        self.stranded_removed = 0;
     }
 
     /// This take's counts: (times its field lost us, times kept words were
@@ -461,7 +503,7 @@ impl Ime {
     /// them out). Not while the field still owes what it kept: then they
     /// are the pill's, so they are never nowhere.
     pub fn words_in_field(&self) -> bool {
-        self.on_target() && !self.awaiting_field && !self.hidden
+        self.on_target() && !self.awaiting_field && !self.hidden && !self.field_changed
     }
 
     /// The take's field came back and has not yet said what it kept: a
@@ -496,9 +538,49 @@ impl Ime {
     /// owner on either side is the old single-field behaviour: the newest.
     fn lost_here(&self) -> Option<usize> {
         let unknown = matches!(self.owner, Owner::Unknown);
-        self.lost
-            .iter()
-            .rposition(|l| unknown || matches!(l.owner, Owner::Unknown) || l.owner == self.owner)
+        self.lost.iter().rposition(|l| {
+            !l.stranded && (unknown || matches!(l.owner, Owner::Unknown) || l.owner == self.owner)
+        })
+    }
+
+    /// A field of this window may hold words of ours: the one that just
+    /// lost us, or one another field took over from.
+    fn owed_here(&self) -> bool {
+        self.lost_here()
+            .is_some_and(|i| self.lost[i].base.is_some())
+            || self
+                .lost
+                .iter()
+                .any(|l| l.stranded && l.base.is_some() && l.owner == self.owner)
+    }
+
+    /// Windows known to keep live words on a focus loss, for the next binding.
+    pub fn keepers(&self) -> &[String] {
+        &self.keepers
+    }
+
+    /// What an earlier binding learned about [`keepers`](Self::keepers).
+    pub fn learn_keepers(&mut self, keepers: &[String]) {
+        self.keepers = keepers.to_vec();
+    }
+
+    fn note_keeper(&mut self) {
+        if let Owner::Window(w) = &self.owner {
+            if !w.is_empty() && self.keepers.last() != Some(w) {
+                let w = w.clone();
+                self.keepers.retain(|k| *k != w);
+                self.keepers.push(w);
+                let over = self.keepers.len().saturating_sub(MAX_KEEPERS);
+                self.keepers.drain(..over);
+            }
+        }
+    }
+
+    /// This take's (times another field of its window took over, fields
+    /// still holding its words that it could not remove).
+    pub fn field_counts(&self) -> (u32, u32) {
+        let left = self.field_changes.saturating_sub(self.stranded_removed);
+        (self.field_changes, left)
     }
 
     /// The window of the field that activated us last.
@@ -618,6 +700,7 @@ impl Ime {
                     self.lose_shown();
                     let owner = self.pending_owner.take().unwrap_or_default();
                     self.owner = if active { owner } else { Owner::Unknown };
+                    self.fresh = active;
                     if self.pending_surrounding.is_none() {
                         self.surrounding = None;
                     }
@@ -649,9 +732,7 @@ impl Ime {
                     && !self.ended
                     && !self.hidden
                     && self.silent.as_ref() != Some(&self.owner)
-                    && self
-                        .lost_here()
-                        .is_some_and(|i| self.lost[i].base.is_some())
+                    && self.owed_here()
                     && self.raw_field().is_none()
                 {
                     self.awaiting_field = true;
@@ -681,7 +762,10 @@ impl Ime {
                         self.stage(&text);
                     }
                 }
-                let kept = self.take_kept();
+                let kept = self.take_kept(reported && self.fresh);
+                if reported {
+                    self.fresh = false;
+                }
                 let probed = std::mem::take(&mut self.probing);
                 let mut requests = self.sync();
                 if let Some(len) = kept {
@@ -824,7 +908,7 @@ impl Ime {
         let old = self
             .lost
             .iter()
-            .rposition(|l| l.owner == owner)
+            .rposition(|l| !l.stranded && l.owner == owner)
             .map(|i| self.lost.remove(i));
         let lost = match old {
             // It has said nothing since it lost us last time: it may hold
@@ -843,6 +927,7 @@ impl Ime {
                     kept,
                     base: old.base,
                     unanswered: false,
+                    stranded: false,
                 }
             }
             _ if probing => return,
@@ -851,9 +936,12 @@ impl Ime {
                 kept: vec![new],
                 base,
                 unanswered: false,
+                stranded: false,
             },
         };
         self.lost.push(lost);
+        let over = self.lost.len().saturating_sub(MAX_LOST);
+        self.lost.drain(..over);
     }
 
     fn warn_if_kept(&self) {
@@ -867,23 +955,39 @@ impl Ime {
     /// The byte length to delete before the cursor when the field turned our
     /// preedit into typed text: its text before the cursor is exactly the
     /// text it had when the preedit appeared, followed by that preedit.
-    fn take_kept(&mut self) -> Option<u32> {
+    /// `fresh`: this is the field's first report since it took the focus.
+    fn take_kept(&mut self, fresh: bool) -> Option<u32> {
         if !self.active() || self.hidden {
             return None;
         }
+        let (before, after) = {
+            let (before, after) = self.raw_field()?;
+            (before.to_string(), after.len())
+        };
+        // A field the owner is using: text in it that reads like words a
+        // field of this window was left holding is the owner's, typed or
+        // pasted. Those words are not looked for any more.
+        if !fresh {
+            let owner = self.owner.clone();
+            self.lost.retain(|l| {
+                !(l.stranded && l.owner == owner && typed_toward(&before, l))
+            });
+        }
         let lost = self.lost_here();
+        let stranded_here = self
+            .lost
+            .iter()
+            .any(|l| l.stranded && l.owner == self.owner);
         // Another window's field with nothing of ours: its text is none of
         // the take's business. What was lost elsewhere stays to be removed
         // there.
-        if lost.is_none() && !self.here() {
+        if lost.is_none() && !stranded_here && !self.here() {
             return None;
         }
-        let (before, after) = self.raw_field()?;
-        let (before, after) = (before.to_string(), after.len());
         // A field reports at most 4000 bytes around its cursor: a longer
         // text comes cut at the front.
         let trimmed = before.len() + after >= MAX_STRING_BYTES;
-        let kept = match lost {
+        let mut kept = match lost {
             Some(i) => {
                 let l = &self.lost[i];
                 l.base
@@ -894,6 +998,23 @@ impl Ime {
                 kept_len(&before, base, std::slice::from_ref(&self.shown), trimmed)
             }),
         };
+        let mut from = lost.filter(|_| kept.is_some());
+        // A field another one took over from, back and showing exactly its
+        // text and the words it kept: only in its first report, before the
+        // owner can have typed anything.
+        if kept.is_none() && fresh {
+            let found = self.lost.iter().enumerate().rev().find_map(|(i, l)| {
+                if !l.stranded || l.owner != self.owner {
+                    return None;
+                }
+                let base = l.base.as_deref()?;
+                kept_len(&before, base, &l.kept, trimmed).map(|len| (i, len))
+            });
+            if let Some((i, len)) = found {
+                kept = Some(len);
+                from = Some(i);
+            }
+        }
         // The same text as when the last removal went out: a report sent
         // before the field applied it, or a removal it did not apply. Never
         // the first (the owner's text before them would go); once, when it
@@ -939,8 +1060,13 @@ impl Ime {
                 applied: false,
             });
             let len = len as u32;
-            if let Some(i) = lost {
+            if let Some(i) = from {
                 let gone = self.lost.remove(i);
+                if gone.stranded {
+                    self.stranded_removed = self.stranded_removed.saturating_add(1);
+                } else {
+                    self.note_keeper();
+                }
                 if self.here() {
                     self.base = gone.base;
                 }
@@ -950,6 +1076,38 @@ impl Ime {
             return Some(len);
         }
         if let Some(i) = lost {
+            let l = &self.lost[i];
+            let unchanged = l.base.as_deref().is_some_and(|base| same_text(&before, base));
+            // The words are there with the owner's own typing after them:
+            // the same field, and nothing of it is removed.
+            let typed_after = l.base.as_deref().is_some_and(|base| {
+                before.strip_prefix(base).is_some_and(|rest| {
+                    l.kept
+                        .iter()
+                        .any(|k| !k.is_empty() && starts_with_text(rest, k))
+                })
+            });
+            let keeper = matches!(&self.owner, Owner::Window(w) if self.keepers.contains(w));
+            // Neither the words nor only the text it had before them: another
+            // field of the window (another composer), or the app changed this
+            // one meanwhile. A field known to keep words that shows only its
+            // old text is another field as well. Both look the same to an
+            // input method when they hold the same text (two empty composers),
+            // so the words stay in the pill for the rest of the take: no
+            // further field is left holding them.
+            let other_field = if unchanged { keeper } else { !typed_after };
+            if matches!(self.owner, Owner::Window(_)) && l.base.is_some() && other_field {
+                tracing::info!(
+                    "Dictation preedit: another field of the window has the focus; what the first one kept is removed only if it comes back unchanged, and live text stays in the pill for the rest of the take"
+                );
+                self.lost[i].stranded = true;
+                self.field_changed = true;
+                self.field_changes = self.field_changes.saturating_add(1);
+                if self.here() {
+                    self.base = Some(before);
+                }
+                return None;
+            }
             // Dropped, or another field of the same window: it starts over
             // from here. Said, so every "may have kept it" has its answer.
             tracing::info!(
@@ -1036,7 +1194,11 @@ impl Ime {
         if !self.on_target() || self.awaiting_field {
             return Vec::new();
         }
-        let want = if self.hidden { "" } else { self.text.as_str() };
+        let want = if self.hidden || self.field_changed {
+            ""
+        } else {
+            self.text.as_str()
+        };
         if want == self.shown {
             return Vec::new();
         }
@@ -1078,6 +1240,33 @@ fn kept_len(before: &str, base: &str, candidates: &[String], trimmed: bool) -> O
         let (head, rest) = (before.get(..cut)?, before.get(cut..)?);
         (same(rest, c) && base.ends_with(head)).then_some(rest.len())
     })
+}
+
+/// `a` and `b` are the same text, a no-break space counting as a space.
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    a.chars().map(norm).eq(b.chars().map(norm))
+}
+
+/// `text` starts with `prefix`, a no-break space counting as a space.
+fn starts_with_text(text: &str, prefix: &str) -> bool {
+    let norm = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    let mut t = text.chars().map(norm);
+    prefix.chars().map(norm).all(|c| t.next() == Some(c))
+}
+
+/// `before` is the text `lost` was left at, followed by the start of (or all
+/// of) one of the words it may hold: what typing or pasting them gives.
+fn typed_toward(before: &str, lost: &Lost) -> bool {
+    let norm = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    let Some(rest) = lost.base.as_deref().and_then(|base| before.strip_prefix(base)) else {
+        return false;
+    };
+    !rest.is_empty()
+        && lost.kept.iter().any(|k| {
+            let mut k = k.chars().map(norm);
+            rest.chars().map(norm).all(|c| k.next() == Some(c))
+        })
 }
 
 /// Characters at the end of `text` that `before` also ends with: how much of
@@ -2560,6 +2749,188 @@ mod tests {
             CommitOutcome::NotActive
         );
         assert_eq!(theirs.before, "notes: hello there");
+    }
+
+    /// The owner types into the focused field: it reports its new text.
+    fn owner_types(ime: &mut Ime, field: &mut Chromium, text: &str) {
+        field.before.push_str(text);
+        field.changed = true;
+        if let Some(report) = field.report() {
+            ime.on_event(report);
+            let requests = ime.on_event(Event::Done);
+            exchange(ime, field, requests);
+        }
+    }
+
+    /// Switching threads in T3 Code mid-take: one composer loses the focus
+    /// to another of the same window, and Chromium keeps the live words in
+    /// the first. Nothing of the second is touched, the words stay in the
+    /// pill from then on (no second field is left holding them), and the
+    /// first loses them when it comes back during the take.
+    #[test]
+    fn switching_composers_in_one_window_touches_neither_composer_wrongly() {
+        const T3: &str = "0x55d0c0a1b2c0";
+        let mut a = Chromium::new("Thread A draft: ");
+        let mut b = Chromium::new("Thread B draft: ");
+        let mut ime = Ime::new();
+        ime.begin_take(Some(T3.into()));
+        come_back(&mut ime, &mut a, T3);
+        for t in ["one", "one two"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut a, requests);
+        }
+        go_away(&mut ime, &mut a);
+        assert_eq!(a.before, "Thread A draft: one two", "Chromium kept them");
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        assert_eq!(b.before, "Thread B draft: ");
+        assert_eq!(b.composing, "", "no live words in the second composer");
+        assert!(!ime.words_in_field(), "the pill has them");
+        assert_eq!(ime.field_counts(), (1, 1));
+        assert!(ime.set("one two three").is_empty());
+        assert!(ime.ready(), "the second composer can take the text");
+        // Back to the first composer, still during the take.
+        go_away(&mut ime, &mut b);
+        assert_eq!(b.before, "Thread B draft: ");
+        come_back(&mut ime, &mut a, T3);
+        assert_eq!(a.before, "Thread A draft: ", "the kept words are gone");
+        assert_eq!(a.composing, "");
+        assert_eq!(ime.field_counts(), (1, 0));
+        let (outcome, requests) = ime.commit("One two three.");
+        assert_eq!(outcome, CommitOutcome::Committed);
+        exchange(&mut ime, &mut a, requests);
+        assert_eq!(a.typed(), "Thread A draft: One two three.\n\n");
+        assert_eq!(b.typed(), "Thread B draft: \n\n");
+    }
+
+    /// Two empty composers look the same to an input method. Once the window
+    /// is known to keep live words on a focus loss, an empty field coming
+    /// back is the other composer: the first one's words are tracked, and
+    /// the live text stays in the pill.
+    #[test]
+    fn two_empty_composers_of_a_window_known_to_keep_words() {
+        const T3: &str = "0x55d0c0a1b2c0";
+        let mut a = Chromium::new("");
+        let mut b = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.begin_take(Some(T3.into()));
+        come_back(&mut ime, &mut a, T3);
+        let requests = ime.set("hello");
+        exchange(&mut ime, &mut a, requests);
+        // A screenshot: the first composer keeps the words and loses them.
+        go_away(&mut ime, &mut a);
+        come_back(&mut ime, &mut a, T3);
+        assert_eq!(a.before, "");
+        assert_eq!(ime.keepers(), [T3.to_string()]);
+        let requests = ime.set("hello there");
+        exchange(&mut ime, &mut a, requests);
+        // Another thread.
+        go_away(&mut ime, &mut a);
+        assert_eq!(a.before, "hello there");
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        assert_eq!((b.before.as_str(), b.composing.as_str()), ("", ""));
+        assert!(!ime.words_in_field());
+        assert_eq!(ime.field_counts(), (1, 1));
+        go_away(&mut ime, &mut b);
+        come_back(&mut ime, &mut a, T3);
+        assert_eq!(a.before, "", "removed from the first composer");
+        assert_eq!(b.before, "");
+    }
+
+    /// What the owner types into the second composer is theirs, even when
+    /// it reads exactly like the words the first one kept, and stays when
+    /// that composer loses and regains the focus.
+    #[test]
+    fn the_owners_typing_is_never_taken_for_the_first_composers_words() {
+        const T3: &str = "0x55d0c0a1b2c0";
+        let mut a = Chromium::new("");
+        let mut b = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.learn_keepers(&[T3.to_string()]);
+        ime.begin_take(Some(T3.into()));
+        come_back(&mut ime, &mut a, T3);
+        let requests = ime.set("hello there");
+        exchange(&mut ime, &mut a, requests);
+        go_away(&mut ime, &mut a);
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        assert_eq!(ime.field_counts(), (1, 1));
+        owner_types(&mut ime, &mut b, "hello");
+        owner_types(&mut ime, &mut b, " there");
+        assert_eq!(b.before, "hello there");
+        go_away(&mut ime, &mut b);
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        assert_eq!(b.before, "hello there", "the owner's words stay");
+        // Pasted in one go, then the focus bounces: still theirs.
+        let mut c = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.learn_keepers(&[T3.to_string()]);
+        ime.begin_take(Some(T3.into()));
+        let mut a = Chromium::new("");
+        come_back(&mut ime, &mut a, T3);
+        let requests = ime.set("hello there");
+        exchange(&mut ime, &mut a, requests);
+        go_away(&mut ime, &mut a);
+        c.changed = true;
+        come_back(&mut ime, &mut c, T3);
+        owner_types(&mut ime, &mut c, "hello there");
+        go_away(&mut ime, &mut c);
+        c.changed = true;
+        come_back(&mut ime, &mut c, T3);
+        assert_eq!(c.before, "hello there");
+    }
+
+    /// The take's text lands in the second composer and reads exactly like
+    /// the words the first one kept: once it is delivered they are not
+    /// looked for any more, so the delivered text never goes.
+    #[test]
+    fn delivered_text_that_reads_like_kept_words_is_never_removed() {
+        const T3: &str = "0x55d0c0a1b2c0";
+        let mut a = Chromium::new("");
+        let mut b = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.learn_keepers(&[T3.to_string()]);
+        ime.begin_take(Some(T3.into()));
+        come_back(&mut ime, &mut a, T3);
+        let requests = ime.set("Hello there.");
+        exchange(&mut ime, &mut a, requests);
+        go_away(&mut ime, &mut a);
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        let (outcome, requests) = ime.commit("Hello there.");
+        assert_eq!(outcome, CommitOutcome::Committed);
+        exchange(&mut ime, &mut b, requests);
+        ime.end_take(true);
+        assert_eq!(ime.field_counts(), (1, 1), "the first composer still has them");
+        go_away(&mut ime, &mut b);
+        b.changed = true;
+        come_back(&mut ime, &mut b, T3);
+        assert_eq!(b.before, "Hello there.");
+        go_away(&mut ime, &mut b);
+        come_back(&mut ime, &mut a, T3);
+        assert_eq!(a.before, "Hello there.", "left as they are after delivery");
+    }
+
+    /// A field whose app changed it while away (a message sent from it, say)
+    /// shows neither its old text nor the words: nothing is removed from it,
+    /// and the live text goes to the pill.
+    #[test]
+    fn a_field_the_app_changed_while_away_loses_nothing() {
+        let mut field = Chromium::new("Draft: ");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        let requests = ime.set("one two");
+        exchange(&mut ime, &mut field, requests);
+        go_away(&mut ime, &mut field);
+        field.before = "Sent. ".into();
+        field.changed = true;
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "Sent. ");
+        assert_eq!(field.composing, "");
+        assert!(!ime.words_in_field());
     }
 
     /// A terminal takes the focus (it has no text-input: only a

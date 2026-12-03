@@ -116,6 +116,10 @@ pub struct Shared {
     pub focus_losses: AtomicU32,
     /// Times words a field kept were removed during the take.
     pub kept_removed: AtomicU32,
+    /// Times another field of the take's window took over during the take.
+    pub field_changes: AtomicU32,
+    /// Fields so left holding the take's words that were not cleaned.
+    pub kept_left: AtomicU32,
     /// What the field said it gained from the take's last commit.
     pub receipt: Mutex<state::Receipt>,
     /// Signalled whenever the state above may have changed.
@@ -353,6 +357,18 @@ impl PreeditHandle {
         settled
     }
 
+    /// This take's (times another field of its window took over, fields
+    /// left holding its words).
+    pub fn field_counts(&self) -> (u32, u32) {
+        let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend.as_ref().map_or((0, 0), |b| {
+            (
+                b.shared.field_changes.load(Ordering::Acquire),
+                b.shared.kept_left.load(Ordering::Acquire),
+            )
+        })
+    }
+
     /// This take's (focus losses, kept words removed) in its field.
     pub fn focus_counts(&self) -> (u32, u32) {
         let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,6 +479,8 @@ pub struct Driver {
     field_dirty: bool,
     /// When to next ask the field for its text (see [`Ime::ask_field`]).
     next_ask: Option<Instant>,
+    /// Windows seen keeping live words on a focus loss, kept across bindings.
+    keepers: Vec<String>,
 }
 
 /// How often a bound field is asked for its text, so edits made after a
@@ -487,6 +505,7 @@ impl Driver {
             field: None,
             field_dirty: false,
             next_ask: None,
+            keepers: Vec::new(),
         }
     }
 
@@ -542,6 +561,7 @@ impl Driver {
     fn release(&mut self, sink: &mut dyn Sink) {
         self.linger_until = None;
         if let Some(mut ime) = self.ime.take() {
+            self.keepers = ime.keepers().to_vec();
             sink.send(ime.clear());
             sink.unbind();
         }
@@ -572,6 +592,7 @@ impl Driver {
                         self.release(sink);
                         if sink.bind() {
                             let mut ime = Ime::new();
+                            ime.learn_keepers(&self.keepers);
                             ime.at(Instant::now());
                             ime.begin_take(start.target.clone());
                             self.ime = Some(ime);
@@ -582,6 +603,8 @@ impl Driver {
                 self.shared.target_seen.store(false, Ordering::Release);
                 self.shared.focus_losses.store(0, Ordering::Release);
                 self.shared.kept_removed.store(0, Ordering::Release);
+                self.shared.field_changes.store(0, Ordering::Release);
+                self.shared.kept_left.store(0, Ordering::Release);
                 Ack::None
             }
             Cmd::Set(text) => {
@@ -724,6 +747,9 @@ impl Driver {
             let (losses, removed) = self.ime.as_ref().map_or((0, 0), Ime::focus_counts);
             self.shared.focus_losses.store(losses, Ordering::Release);
             self.shared.kept_removed.store(removed, Ordering::Release);
+            let (changes, left) = self.ime.as_ref().map_or((0, 0), Ime::field_counts);
+            self.shared.field_changes.store(changes, Ordering::Release);
+            self.shared.kept_left.store(left, Ordering::Release);
         }
         if let Some(ime) = &self.ime {
             *self
