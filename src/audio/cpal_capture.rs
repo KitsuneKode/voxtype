@@ -9,7 +9,7 @@
 use super::{capture_buffer::CaptureBuffer, AudioCapture};
 use crate::config::AudioConfig;
 use crate::error::AudioError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,52 @@ enum CaptureCommand {
 struct StreamBuildParams {
     buffer: Arc<Mutex<CaptureBuffer>>,
     source_channels: usize,
+    /// When the stream last delivered samples ([`boot_ms`]).
+    heard: Arc<AtomicU64>,
+}
+
+/// Milliseconds on a clock that keeps counting while the machine sleeps
+/// (`CLOCK_BOOTTIME`), unlike [`Instant`], which stops: a warm window
+/// measured with it would outlast a suspend.
+fn boot_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: clock_gettime only writes the timespec it is given.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
+/// A parked stream that has delivered nothing for this long has stalled.
+/// A live one delivers a buffer every few tens of milliseconds, in silence
+/// too.
+const STALLED_MS: u64 = 500;
+
+/// Why a warm stream parked at `parked_at`, last heard at `heard` (both
+/// [`boot_ms`]), must not be resumed at `now`: a take resumed on it would
+/// lose its start until the dead-input guard or the silence reopen notice.
+fn stale_warm_stream(
+    now: u64,
+    parked_at: u64,
+    heard: u64,
+    window: Option<Duration>,
+    source_changed: bool,
+) -> Option<&'static str> {
+    if source_changed {
+        return Some("the default microphone changed");
+    }
+    if window.is_some_and(|w| now.saturating_sub(parked_at) > w.as_millis() as u64) {
+        return Some("its warm window ran out while the machine slept");
+    }
+    if now.saturating_sub(heard) > STALLED_MS {
+        return Some("it stopped delivering audio");
+    }
+    None
 }
 
 /// The warm sender and the capture buffer stay usable after a panic while
@@ -273,7 +319,22 @@ impl AudioCapture for CpalCapture {
         // handing back a receiver that never yields a sample.
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
 
-        let warm_window = self.warm.as_ref().map(|_| self.config.warm_mic_window());
+        // The default source when it opened: a take after the default
+        // changed (a headset plugged in) opens the new one instead of
+        // resuming this stream, and a Bluetooth one, slow to start, stays
+        // warm longer.
+        let source = (self.config.device == "default")
+            .then(super::default_source::current)
+            .flatten();
+        let opened_on = source.as_ref().map(|s| s.generation);
+        let bluetooth = source.as_ref().is_some_and(super::default_source::Snapshot::bluetooth);
+        let warm_window = self
+            .warm
+            .as_ref()
+            .map(|_| self.config.warm_mic_window_for(bluetooth));
+        if bluetooth && warm_window.is_some() {
+            tracing::debug!("Bluetooth microphone: warm for {:?}", warm_window);
+        }
         let limit = (u64::from(source_sample_rate) * self.config.pre_roll().as_millis() as u64
             / 1000)
             .try_into()
@@ -295,6 +356,8 @@ impl AudioCapture for CpalCapture {
             // The flag is read by `is_stream_dead` so `start()` can rebuild
             // rather than hand back a stream that will never produce a sample.
             let stream_dead = Arc::new(AtomicBool::new(false));
+            let heard = Arc::new(AtomicU64::new(boot_ms()));
+            let parked_at = std::cell::Cell::new(0u64);
             let device_label = device_name.clone();
 
             let mut initial = CaptureBuffer::Closed;
@@ -310,6 +373,7 @@ impl AudioCapture for CpalCapture {
                 let params = StreamBuildParams {
                     buffer: buffer.clone(),
                     source_channels,
+                    heard: heard.clone(),
                 };
                 let stream = match sample_format {
                     cpal::SampleFormat::F32 => {
@@ -377,6 +441,7 @@ impl AudioCapture for CpalCapture {
                         let warm = warm_window.is_some() && healthy;
                         let _ = reply.send(buffer.stop(warm.then_some(limit)));
                         if warm {
+                            parked_at.set(boot_ms());
                             StreamState::Warm
                         } else {
                             StreamState::Closed
@@ -384,6 +449,25 @@ impl AudioCapture for CpalCapture {
                     }
                     CaptureCommand::Resume(tx, reply) => {
                         if stream_dead.load(Ordering::SeqCst) {
+                            return StreamState::Closed;
+                        }
+                        // Dropping `reply` makes `start()` open the device
+                        // afresh.
+                        if let Some(why) = stale_warm_stream(
+                            boot_ms(),
+                            parked_at.get(),
+                            heard.load(Ordering::Relaxed),
+                            warm_window,
+                            opened_on.is_some_and(|at| {
+                                super::default_source::current()
+                                    .is_some_and(|now| now.generation != at)
+                            }),
+                        ) {
+                            tracing::info!(
+                                "Opening the microphone afresh: the warm stream of '{}' was not resumed, {}",
+                                device_label,
+                                why
+                            );
                             return StreamState::Closed;
                         }
                         reopened.set(false);
@@ -639,6 +723,7 @@ where
     let StreamBuildParams {
         buffer,
         source_channels,
+        heard,
     } = params;
     let stream = device
         .build_input_stream(
@@ -656,6 +741,7 @@ where
                     })
                     .collect();
 
+                heard.store(boot_ms(), Ordering::Relaxed);
                 if let Ok(mut buffer) = buffer.lock() {
                     buffer.push(mono_f32);
                 }
@@ -689,6 +775,34 @@ mod tests {
             thread: None,
         });
         assert!(lock(&mic.parked).take().is_some());
+    }
+
+    /// A warm stream is resumed only while it is live: not after its window
+    /// ran out on the boot clock (a suspend, which `Instant` does not
+    /// count), nor once it has gone half a second without a buffer (a sound
+    /// server that stopped feeding it). Either way the take opens the device
+    /// afresh instead of losing its start.
+    #[test]
+    fn a_warm_stream_is_resumed_only_while_live() {
+        use super::*;
+        let window = Some(Duration::from_secs(5));
+        assert_eq!(stale_warm_stream(10_000, 8_000, 9_990, window, false), None);
+        assert!(
+            stale_warm_stream(10_000, 8_000, 9_990, window, true).is_some(),
+            "a headset became the default"
+        );
+        assert!(
+            stale_warm_stream(10_000 + 3_600_000, 8_000, 10_000 + 3_600_000, window, false).is_some(),
+            "an hour asleep"
+        );
+        assert!(
+            stale_warm_stream(10_000, 8_000, 9_000, window, false).is_some(),
+            "a second without a buffer"
+        );
+        assert_eq!(stale_warm_stream(10_000, 8_000, 9_600, None, false), None);
+        let a = boot_ms();
+        thread::sleep(Duration::from_millis(20));
+        assert!(boot_ms() >= a + 15);
     }
 
     /// `warm_mic_secs = 0` builds a capture that never parks its stream, so

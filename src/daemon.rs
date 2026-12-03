@@ -2081,6 +2081,12 @@ impl Daemon {
 
     pub fn new(mut config: Config, config_path: Option<PathBuf>) -> Self {
         config.whisper.audio_over_stdin = config.audio.warm_mic_secs > 0;
+        // Know the default microphone before the first take opens it (see
+        // `audio::default_source`): only the warm mic needs it.
+        #[cfg(not(test))]
+        if config.audio.warm_mic_secs > 0 && config.audio.device == "default" {
+            crate::audio::default_source::watch();
+        }
         if config.audio.release_tail_ms > crate::config::MAX_RELEASE_TAIL_MS {
             tracing::warn!(
                 "release_tail_ms = {} is above its cap; using {} ms",

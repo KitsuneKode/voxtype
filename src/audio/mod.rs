@@ -5,6 +5,7 @@
 
 mod capture_buffer;
 pub mod cpal_capture;
+pub mod default_source;
 pub mod devices;
 pub mod dual_capture;
 pub mod echo_cancel;

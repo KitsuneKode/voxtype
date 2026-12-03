@@ -1108,6 +1108,18 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Time to keep the microphone open after a dictation (0 disables).",
     ),
     spec(
+        "audio.warm_mic_bluetooth_secs",
+        "audio",
+        "warm_mic_bluetooth_secs",
+        KeyType::Int {
+            min: 0,
+            max: crate::config::MAX_WARM_MIC_SECS as i64,
+        },
+        "Audio",
+        "Warm mic secs (Bluetooth)",
+        "Longer warm window when the default microphone is a Bluetooth headset, which is slow to start.",
+    ),
+    spec(
         "audio.pre_roll_ms",
         "audio",
         "pre_roll_ms",
@@ -3816,6 +3828,7 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
 
         "audio.device" => json!(cfg.audio.device),
         "audio.warm_mic_secs" => json!(cfg.audio.warm_mic_secs),
+        "audio.warm_mic_bluetooth_secs" => json!(cfg.audio.warm_mic_bluetooth_secs),
         "audio.pre_roll_ms" => json!(cfg.audio.pre_roll_ms),
         "audio.release_tail_ms" => json!(cfg.audio.release_tail_ms),
         "audio.queue_dictations" => json!(cfg.audio.queue_dictations),
@@ -4619,6 +4632,7 @@ mod tests {
         let spec = |key| scalar_keys().find(|s| s.key == key).unwrap();
         for (key, cap) in [
             ("audio.warm_mic_secs", crate::config::MAX_WARM_MIC_SECS),
+            ("audio.warm_mic_bluetooth_secs", crate::config::MAX_WARM_MIC_SECS),
             ("audio.pre_roll_ms", crate::config::MAX_PRE_ROLL_MS),
             ("audio.release_tail_ms", crate::config::MAX_RELEASE_TAIL_MS),
         ] {
@@ -4643,6 +4657,14 @@ mod tests {
         assert!(audio.release_tail().is_zero());
         assert_eq!(audio.warm_mic_window(), std::time::Duration::from_secs(3));
         assert_eq!(audio.pre_roll(), std::time::Duration::from_millis(250));
+        // A Bluetooth source stays warm longer, never past the cap, and
+        // only when the warm mic is on.
+        assert_eq!(audio.warm_mic_window_for(true), std::time::Duration::from_secs(30));
+        assert_eq!(audio.warm_mic_window_for(false), std::time::Duration::from_secs(3));
+        audio.warm_mic_bluetooth_secs = 999;
+        assert_eq!(audio.warm_mic_window_for(true), std::time::Duration::from_secs(120));
+        audio.warm_mic_secs = 0;
+        assert!(audio.warm_mic_window_for(true).is_zero());
     }
 
     #[test]

@@ -1024,7 +1024,9 @@ mod tests {
     /// add it to `NOT_IN_TUI` with a reason rather than deleting the test.
     #[test]
     fn every_audio_schema_key_has_a_form_field() {
-        const NOT_IN_TUI: &[&str] = &[];
+        // Only lengthens the warm window for a Bluetooth default source;
+        // config file only.
+        const NOT_IN_TUI: &[&str] = &["audio.warm_mic_bluetooth_secs"];
 
         let expected: Vec<&str> = scalar_keys()
             .filter(|s| s.section == "Audio")

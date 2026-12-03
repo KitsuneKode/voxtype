@@ -18,6 +18,13 @@ pub struct AudioConfig {
     #[serde(default)]
     pub warm_mic_secs: u32,
 
+    /// The warm window when the default microphone is a Bluetooth headset,
+    /// whose microphone takes a second or more to start (the headset moves
+    /// from A2DP to HFP). Only lengthens `warm_mic_secs`, never turns it on;
+    /// the headset stays in HFP (call quality) for the window. Default: 30.
+    #[serde(default = "default_warm_mic_bluetooth_secs")]
+    pub warm_mic_bluetooth_secs: u32,
+
     /// Milliseconds of microphone input to retain during the warm window.
     #[serde(default = "default_pre_roll_ms")]
     pub pre_roll_ms: u32,
@@ -126,6 +133,7 @@ impl Default for AudioConfig {
             device: default_audio_device(),
             sample_rate: default_audio_sample_rate(),
             warm_mic_secs: 0,
+            warm_mic_bluetooth_secs: default_warm_mic_bluetooth_secs(),
             pre_roll_ms: default_pre_roll_ms(),
             release_tail_ms: 0,
             queue_dictations: false,
@@ -150,6 +158,10 @@ fn default_audio_device() -> String {
     "default".to_string()
 }
 
+fn default_warm_mic_bluetooth_secs() -> u32 {
+    30
+}
+
 fn default_audio_sample_rate() -> u32 {
     16000
 }
@@ -168,6 +180,17 @@ impl AudioConfig {
     /// `warm_mic_secs`, held to [`MAX_WARM_MIC_SECS`] whatever set it.
     pub fn warm_mic_window(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.warm_mic_secs.min(MAX_WARM_MIC_SECS).into())
+    }
+
+    /// The warm window for a source, longer for a Bluetooth one
+    /// (`warm_mic_bluetooth_secs`) when the warm mic is on at all.
+    pub fn warm_mic_window_for(&self, bluetooth: bool) -> std::time::Duration {
+        let secs = if bluetooth && self.warm_mic_secs > 0 {
+            self.warm_mic_secs.max(self.warm_mic_bluetooth_secs)
+        } else {
+            self.warm_mic_secs
+        };
+        std::time::Duration::from_secs(secs.min(MAX_WARM_MIC_SECS).into())
     }
 
     /// `pre_roll_ms`, held to [`MAX_PRE_ROLL_MS`] whatever set it.

@@ -53,6 +53,9 @@ sample_rate = 16000
 # one starts with up to pre_roll_ms of what came just before the key (0 = off)
 # warm_mic_secs = 0
 # pre_roll_ms = 250
+# Longer warm window when the default microphone is a Bluetooth headset,
+# which takes a second or more to start (only when warm_mic_secs is on)
+# warm_mic_bluetooth_secs = 30
 
 # After a stop, keep listening while the last word is still being said: up
 # to release_tail_ms, ending after a short silence (0 = stop at once)
