@@ -615,7 +615,7 @@ impl Driver {
                     Some(ime)
                         if (ime.active() || ime.lost_pending()) && self.linger_until.is_none() =>
                     {
-                        ime.end_take();
+                        ime.end_take(true);
                         sink.send(ime.clear());
                         self.linger_until = Some(Instant::now() + LINGER);
                     }
@@ -629,7 +629,7 @@ impl Driver {
                     // A field kept the cancelled take's live words: remove
                     // them when it comes back, within LINGER.
                     Some(ime) if ime.lost_pending() => {
-                        ime.end_take();
+                        ime.end_take(false);
                         sink.send(ime.clear());
                         self.linger_until = Some(Instant::now() + LINGER);
                     }

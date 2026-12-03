@@ -304,13 +304,19 @@ impl Ime {
         [probe, send].into_iter().flatten().min()
     }
 
-    /// The take ended (delivered, or cancelled): the binding only lingers
-    /// now. No probe is shown any more, and none is waited for: a probe
-    /// shown after the take's text went in sits at the end of that text,
-    /// and a field that never answers keeps it until the message is sent.
-    pub fn end_take(&mut self) {
-        self.ended = true;
+    /// The take ended and the binding only lingers. After a `delivered`
+    /// take no probe is shown any more, and none is waited for: its text
+    /// went in at the cursor, a probe would sit right after it, and a field
+    /// that never answers keeps it until the message is sent (2026-12-03
+    /// 20:18:10). After a cancelled take nothing went in: a field coming
+    /// back owing its words is still probed, as during a take, within
+    /// [`PROBE_WAIT`].
+    pub fn end_take(&mut self, delivered: bool) {
         self.pending = None;
+        if !delivered {
+            return;
+        }
+        self.ended = true;
         if std::mem::take(&mut self.awaiting_field) {
             self.probe_deadline = None;
             if let Some(i) = self.lost_here() {
@@ -2353,7 +2359,7 @@ mod tests {
         exchange(&mut ime, &mut field, requests);
         assert_eq!(field.composing, "");
         field.before.push_str("The final text.");
-        ime.end_take();
+        ime.end_take(true);
         // 20:18:08 a panel takes the keys, 20:18:10 T3 has them back.
         at += 14_000;
         ime.at(ms(at));
@@ -2688,5 +2694,49 @@ mod tests {
         assert!(requests.is_empty(), "{requests:?}");
         assert!(ime.field().is_none());
         assert!(ime.lost_pending(), "still owed by the take's field");
+    }
+
+    /// A cancelled take whose words the field kept: nothing of the take
+    /// went in, so a field coming back is still probed (and only for
+    /// PROBE_WAIT), and what it kept is removed when it answers.
+    #[test]
+    fn after_a_cancelled_take_the_field_is_still_probed_within_the_bound() {
+        let t0 = Instant::now();
+        let mut field = Chromium::new("Ask: ");
+        let mut ime = Ime::new();
+        ime.at(t0);
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        for t in ["one", "one two"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut field, requests);
+        }
+        go_away(&mut ime, &mut field);
+        ime.end_take(false);
+        let requests = ime.clear();
+        exchange(&mut ime, &mut field, requests);
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "Ask: ");
+        assert_eq!(field.composing, "");
+        // Silent this time: the probe goes within the bound.
+        let mut field = Chromium::new("Ask: ");
+        let mut ime = Ime::new();
+        ime.at(t0);
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        for t in ["one", "one two"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut field, requests);
+        }
+        go_away(&mut ime, &mut field);
+        ime.end_take(false);
+        assert!(ime.clear().is_empty(), "nothing shown while away");
+        field.silent = true;
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.composing, PROBE);
+        ime.at(t0 + PROBE_WAIT);
+        let requests = ime.tick();
+        exchange(&mut ime, &mut field, requests);
+        assert_eq!(field.composing, "");
     }
 }
