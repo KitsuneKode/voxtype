@@ -625,6 +625,25 @@ pub(crate) async fn run_with_stdin(
 pub async fn run_hook(command: &str, hook_name: &str) -> Result<(), String> {
     tracing::debug!("Running {} hook: {}", hook_name, command);
 
+    // `hyprctl dispatch ...` (entering or leaving a submap around the
+    // output) is one request on Hyprland's socket: no shell and no hyprctl
+    // to start, 6-11 ms each per dictation (2026-12-03). Anything Hyprland
+    // does not answer `ok` runs through the shell as before.
+    if let Some(request) = hypr_ipc::hyprctl_dispatch_request(command) {
+        let sent = tokio::task::spawn_blocking(move || hypr_ipc::dispatch(&request))
+            .await
+            .unwrap_or(false);
+        if sent {
+            tracing::info!("{} hook completed successfully (Hyprland socket)", hook_name);
+            deferred_notice::succeeded(&format!("hook:{hook_name}:"));
+            return Ok(());
+        }
+        tracing::debug!(
+            "{} hook: Hyprland's socket did not take it; running the command",
+            hook_name
+        );
+    }
+
     let output = match Command::new("sh")
         .arg("-c")
         .arg(command)

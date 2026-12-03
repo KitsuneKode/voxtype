@@ -25,7 +25,11 @@ fn socket() -> Option<PathBuf> {
 }
 
 fn request(cmd: &str) -> Option<String> {
-    let mut stream = UnixStream::connect(socket()?).ok()?;
+    request_at(&socket()?, cmd)
+}
+
+fn request_at(socket: &std::path::Path, cmd: &str) -> Option<String> {
+    let mut stream = UnixStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(TIMEOUT)).ok()?;
     stream.write_all(cmd.as_bytes()).ok()?;
@@ -128,9 +132,129 @@ pub fn focus_window(address: &str) -> bool {
     ok && active_window().flatten().as_deref() == Some(address)
 }
 
+/// The request `hyprctl` sends for `command`, when `command` is a plain
+/// `hyprctl dispatch ...` (an output hook such as entering a submap): words
+/// and quotes only, no flags, no other shell syntax. `None` for anything
+/// else, which then runs through the shell as before.
+pub(crate) fn hyprctl_dispatch_request(command: &str) -> Option<String> {
+    if has_shell_syntax(command) {
+        return None;
+    }
+    let words = shlex::split(command)?;
+    let [program, verb, args @ ..] = words.as_slice() else {
+        return None;
+    };
+    if program != "hyprctl" || verb != "dispatch" || args.is_empty() {
+        return None;
+    }
+    if args.iter().any(|a| a.starts_with('-') || a.contains('\n')) {
+        return None;
+    }
+    // hyprctl joins its arguments with spaces.
+    Some(format!("dispatch {}", args.join(" ")))
+}
+
+/// Whether `command` has shell syntax outside quotes (operators,
+/// expansions, redirections, escapes): then only the shell can run it.
+fn has_shell_syntax(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            // Inside double quotes the shell still expands these.
+            Some('"') if matches!(c, '$' | '`' | '\\') => return true,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if !(c.is_alphanumeric() || " \t_-.,:/=+@%^".contains(c)) => return true,
+            None => {}
+        }
+    }
+    quote.is_some()
+}
+
+/// Send `request` (from [`hyprctl_dispatch_request`]) to Hyprland; true
+/// when it answered `ok`, as `hyprctl` would have.
+pub(crate) fn dispatch(request: &str) -> bool {
+    socket().is_some_and(|s| dispatched(&s, request))
+}
+
+fn dispatched(socket: &std::path::Path, request: &str) -> bool {
+    request_at(socket, request).is_some_and(|r| r.trim() == "ok")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_hyprctl_dispatch_hook_goes_over_the_socket() {
+        assert_eq!(
+            hyprctl_dispatch_request(r#"hyprctl dispatch 'hl.dsp.submap("voxtype_suppress")'"#)
+                .as_deref(),
+            Some(r#"dispatch hl.dsp.submap("voxtype_suppress")"#)
+        );
+        assert_eq!(
+            hyprctl_dispatch_request("hyprctl dispatch submap reset").as_deref(),
+            Some("dispatch submap reset")
+        );
+        assert_eq!(
+            hyprctl_dispatch_request(r#"hyprctl dispatch "submap" "voxtype""#).as_deref(),
+            Some("dispatch submap voxtype")
+        );
+    }
+
+    #[test]
+    fn anything_else_still_runs_through_the_shell() {
+        for command in [
+            "hyprctl dispatch submap reset; notify-send done",
+            "hyprctl dispatch submap reset && true",
+            "hyprctl dispatch submap $SUBMAP",
+            r#"hyprctl dispatch "submap $SUBMAP""#,
+            "hyprctl dispatch submap `whoami`",
+            "hyprctl dispatch submap reset > /dev/null",
+            "hyprctl -i 1 dispatch submap reset",
+            "hyprctl dispatch -- submap reset",
+            "hyprctl keyword general:gaps_in 0",
+            "hyprctl dispatch",
+            "/usr/bin/hyprctl dispatch submap reset",
+            "hyprctl dispatch 'submap reset",
+            "hyprctl dispatch submap re\\set",
+            "swaymsg mode default",
+        ] {
+            assert_eq!(hyprctl_dispatch_request(command), None, "{command}");
+        }
+    }
+
+    /// Only Hyprland's `ok` counts; any other answer, or no socket, means
+    /// the hook runs through the shell instead.
+    #[test]
+    fn only_ok_counts_as_dispatched() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("voxtype-hypr-ipc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".socket.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in ["ok", "Invalid dispatcher"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 256];
+                let n = stream.read(&mut buf).unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            seen
+        });
+        assert!(dispatched(&path, r#"dispatch hl.dsp.submap("reset")"#));
+        assert!(!dispatched(&path, "dispatch nosuch"));
+        assert_eq!(
+            server.join().unwrap(),
+            [r#"dispatch hl.dsp.submap("reset")"#, "dispatch nosuch"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dispatched(&path, "dispatch submap reset"));
+    }
 
     #[test]
     fn only_hyprland_window_addresses_are_accepted() {
