@@ -10,7 +10,7 @@
 //!   - eitype: EI protocol, works on GNOME/KDE/Sway with libei
 //!   - ydotool: Works on X11/Wayland/TTY, requires ydotoold daemon
 
-use super::clipboard_restore::{self, Snapshot};
+use super::clipboard_restore::{self, Snapshot, Wait};
 use super::hyprland::HyprlandDispatch;
 use super::session::{detect, DisplaySession};
 use super::TextOutput;
@@ -701,6 +701,44 @@ impl PasteOutput {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+type Held = (
+    &'static super::data_control::Clipboard,
+    std::sync::Arc<super::data_control::Source>,
+);
+#[cfg(not(all(target_os = "linux", feature = "preedit")))]
+type Held = std::convert::Infallible;
+
+/// Put `text` on the clipboard from the daemon itself (Wayland data
+/// control). `None` where that is not available; the caller uses `wl-copy`.
+async fn hold_in_process(text: &str) -> Option<Held> {
+    #[cfg(all(target_os = "linux", feature = "preedit"))]
+    {
+        if detect() != DisplaySession::Wayland {
+            return None;
+        }
+        let clipboard = super::data_control::shared()?;
+        match clipboard
+            .copy(
+                text.as_bytes().to_vec(),
+                super::clipboard::WL_COPY_TEXT_MIME,
+            )
+            .await
+        {
+            Ok(source) => Some((clipboard, source)),
+            Err(e) => {
+                tracing::warn!("Clipboard: could not hold the paste ({}); using wl-copy", e);
+                None
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "preedit")))]
+    {
+        let _ = text;
+        None
+    }
+}
+
 /// The shortest wait after the paste keystroke before the clipboard is
 /// restored: the focused app reads the clipboard when it handles the
 /// keystroke, which can come after the keystroke tool exits.
@@ -746,9 +784,18 @@ impl TextOutput for PasteOutput {
             text.to_string()
         };
 
-        // Step 1: Copy to clipboard
+        // Step 1: Copy to clipboard. With something to restore, the
+        // daemon serves the paste itself where the compositor allows, so
+        // the restore can wait for the app's read instead of a timer.
         super::take::check_target().await?;
-        self.copy_to_clipboard(&text_to_paste).await?;
+        let held = if matches!(snapshot, Snapshot::Saved(_)) {
+            hold_in_process(&text_to_paste).await
+        } else {
+            None
+        };
+        if held.is_none() {
+            self.copy_to_clipboard(&text_to_paste).await?;
+        }
 
         // Step 2: Pick and simulate the paste keystroke at once: wl-copy
         // returns only after it owns the selection, so the clipboard is set.
@@ -762,6 +809,10 @@ impl TextOutput for PasteOutput {
             }
         };
         super::take::check_target().await?;
+        #[cfg(all(target_os = "linux", feature = "preedit"))]
+        if let Some((_, source)) = &held {
+            source.mark_keystroke();
+        }
         self.simulate_paste_keystroke(keystroke).await?;
 
         // Send Enter key if configured
@@ -773,11 +824,22 @@ impl TextOutput for PasteOutput {
         // caller: the paste has landed, so the daemon reports success and
         // goes idle now instead of restore_clipboard_delay_ms later (#1079).
         if let Snapshot::Saved(original) = snapshot {
-            clipboard_restore::schedule_restore(
-                original,
-                text_to_paste.as_bytes().to_vec(),
-                restore_settle(self.restore_clipboard_delay_ms),
-            );
+            let settle = restore_settle(self.restore_clipboard_delay_ms);
+            #[cfg(all(target_os = "linux", feature = "preedit"))]
+            let wait = match held {
+                Some((clipboard, source)) => Wait::Read {
+                    clipboard,
+                    source,
+                    floor: settle,
+                },
+                None => Wait::Delay(settle),
+            };
+            #[cfg(not(all(target_os = "linux", feature = "preedit")))]
+            let wait = {
+                let _ = held;
+                Wait::Delay(settle)
+            };
+            clipboard_restore::schedule_restore(original, text_to_paste.as_bytes().to_vec(), wait);
         }
 
         tracing::info!(

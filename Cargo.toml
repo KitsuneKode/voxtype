@@ -333,6 +333,9 @@ clap_mangen = "0.2"
 
 [dev-dependencies]
 dirs = "5.0"
+# A fake compositor for the in-process clipboard's tests (data control).
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 # Paused clock for timer tests (meeting level events).
 tokio = { version = "1", features = ["test-util"] }
 

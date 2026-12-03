@@ -34,7 +34,11 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use super::clipboard::WL_COPY_TEXT_MIME;
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+use super::data_control::{self, Clipboard, SettleRule, Settled, Source};
 use super::session::{detect, DisplaySession};
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+use std::sync::Arc;
 
 /// How long one clipboard read may take. Answering a selection request is
 /// a few milliseconds for a live app; two seconds only ever trips for an
@@ -44,8 +48,9 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest clipboard content that is saved for restoration.
 const MAX_CLIPBOARD_SIZE: usize = 100 * 1024 * 1024;
 
-/// Text types in the order a restore prefers them.
-const TEXT_TYPES: &[&str] = &[
+/// Text types in the order a restore prefers them, and the types a text
+/// copy is offered under (as `wl-copy` does).
+pub(crate) const TEXT_TYPES: &[&str] = &[
     "text/plain;charset=utf-8",
     "text/plain",
     "UTF8_STRING",
@@ -180,6 +185,10 @@ pub(crate) async fn snapshot() -> Snapshot {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         // Matches the old behaviour: no session to read from.
         return snapshot_xclip().await;
+    }
+    #[cfg(all(target_os = "linux", feature = "preedit"))]
+    if let Some(clipboard) = super::data_control::shared() {
+        return clipboard.snapshot(MAX_CLIPBOARD_SIZE).await;
     }
     snapshot_wl_paste().await
 }
@@ -341,26 +350,108 @@ struct PendingRestore {
 /// The restore scheduled by the last paste, until it runs.
 static PENDING: Mutex<Option<PendingRestore>> = Mutex::new(None);
 
-/// Schedule putting `original` back `delay` after a paste of `pasted`.
-/// Returns at once: the paste is done, and the daemon can report success
-/// and take the next command while the delay runs (#1079).
-pub(crate) fn schedule_restore(original: ClipboardContent, pasted: Vec<u8>, delay: Duration) {
+/// How a restore waits after the paste.
+pub(crate) enum Wait {
+    /// A fixed delay: `wl-copy` held the paste, and its reads cannot be seen.
+    Delay(Duration),
+    /// Until the app has read the paste from our own selection (see
+    /// `data_control`); `floor` is the configured delay, kept until the
+    /// clipboard managers have been counted.
+    #[cfg(all(target_os = "linux", feature = "preedit"))]
+    Read {
+        clipboard: &'static Clipboard,
+        source: Arc<Source>,
+        floor: Duration,
+    },
+}
+
+/// Put `original` back once the app has read the paste `source` served,
+/// unless a newer copy replaced it. What [`schedule_restore`] does, without
+/// the pending bookkeeping (for tests).
+#[cfg(all(test, target_os = "linux", feature = "preedit"))]
+pub(crate) async fn restore_after_read(
+    clipboard: &'static Clipboard,
+    original: ClipboardContent,
+    source: Arc<Source>,
+    rule: SettleRule,
+) -> RestoreOutcome {
+    let settled = source.settle(rule).await;
+    write_after_read(clipboard, &original, &source, settled).await
+}
+
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+async fn write_after_read(
+    clipboard: &'static Clipboard,
+    original: &ClipboardContent,
+    source: &Arc<Source>,
+    settled: Settled,
+) -> RestoreOutcome {
+    match settled {
+        Settled::NewerCopy => return RestoreOutcome::KeptNewerCopy,
+        Settled::NoRead => {
+            tracing::debug!("No app read the paste within the cap; restoring the clipboard")
+        }
+        Settled::Read => {}
+    }
+    match clipboard
+        .restore(original.data.clone(), &original.mime_type, source)
+        .await
+    {
+        Ok(Some(restored)) => {
+            // Reads of a restored text selection are all clipboard
+            // managers': count them for the next paste.
+            if data_control::is_text_type(&original.mime_type) {
+                data_control::learn_watchers(restored);
+            }
+            RestoreOutcome::Restored
+        }
+        Ok(None) => RestoreOutcome::KeptNewerCopy,
+        Err(e) => RestoreOutcome::Failed(e),
+    }
+}
+
+/// Put `original` back on the clipboard as `wait` says, after a paste of
+/// `pasted`. Returns at once: the paste is done, and the daemon can report
+/// success and take the next command while the wait runs (#1079).
+pub(crate) fn schedule_restore(original: ClipboardContent, pasted: Vec<u8>, wait: Wait) {
     let (cancel, cancelled) = oneshot::channel::<()>();
     let check = pasted.clone();
     let task = tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = cancelled => return RestoreOutcome::Superseded(original),
-        }
-        let outcome = match still_holds(&check).await {
-            Some(false) => RestoreOutcome::KeptNewerCopy,
-            None => RestoreOutcome::Failed(
-                "could not read the clipboard to check for a newer copy".into(),
-            ),
-            Some(true) => match write_back(&original).await {
-                Ok(()) => RestoreOutcome::Restored,
-                Err(e) => RestoreOutcome::Failed(e),
-            },
+        let outcome = match wait {
+            Wait::Delay(delay) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancelled => return RestoreOutcome::Superseded(original),
+                }
+                match still_holds(&check).await {
+                    Some(false) => RestoreOutcome::KeptNewerCopy,
+                    None => RestoreOutcome::Failed(
+                        "could not read the clipboard to check for a newer copy".into(),
+                    ),
+                    Some(true) => match write_back(&original).await {
+                        Ok(()) => RestoreOutcome::Restored,
+                        Err(e) => RestoreOutcome::Failed(e),
+                    },
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "preedit"))]
+            Wait::Read {
+                clipboard,
+                source,
+                floor,
+            } => {
+                let rule = SettleRule {
+                    watchers: data_control::watchers(),
+                    floor,
+                    grace: data_control::READ_GRACE,
+                    cap: data_control::READ_CAP.max(floor),
+                };
+                let settled = tokio::select! {
+                    settled = source.settle(rule) => settled,
+                    _ = cancelled => return RestoreOutcome::Superseded(original),
+                };
+                write_after_read(clipboard, &original, &source, settled).await
+            }
         };
         match &outcome {
             RestoreOutcome::Restored => tracing::debug!("Restored original clipboard content"),

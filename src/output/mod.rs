@@ -24,6 +24,8 @@ pub mod active_window;
 pub mod cgevent;
 pub mod clipboard;
 pub(crate) mod clipboard_restore;
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+pub(crate) mod data_control;
 pub mod deferred_notice;
 pub mod dotool;
 pub mod eitype;
