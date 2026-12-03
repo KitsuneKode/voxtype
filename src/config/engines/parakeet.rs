@@ -148,6 +148,32 @@ pub struct ParakeetConfig {
     #[serde(default = "default_final_pass_segment_secs")]
     pub final_pass_segment_secs: f32,
 
+    /// Silence after speech, in seconds, that ends a clause for the final
+    /// pass. Each finished clause is decoded in the background while you
+    /// keep speaking (full context, vocabulary rescoring), cut in the middle
+    /// of the pause so no word is split, and a take whose key comes up after
+    /// a pause needs no decode at the stop at all. 0 = no pause cuts: only
+    /// `final_pass_segment_secs` pieces of long takes. Needs
+    /// `streaming_commit = "on_stop"`. Default: 0.45.
+    #[serde(default = "default_final_pass_pause_secs")]
+    pub final_pass_pause_secs: f32,
+
+    /// Shortest clause, in seconds, the final pass keeps on its own. A
+    /// shorter one waits for the next pause and is decoded with what
+    /// follows, so a few words are never cut off from their sentence.
+    /// Default: 3.
+    #[serde(default = "default_final_pass_min_clause_secs")]
+    pub final_pass_min_clause_secs: f32,
+
+    /// Silence after speech, in seconds, after which the final pass decodes
+    /// the take so far as if you had let go of the key there. When you do
+    /// let go with nothing said since, that decode is the transcript's end
+    /// and the stop decodes nothing; when you carry on it is dropped, or
+    /// kept as a clause once the pause reaches `final_pass_pause_secs`.
+    /// 0 = off. Default: 0.25.
+    #[serde(default = "default_final_pass_tail_pause_secs")]
+    pub final_pass_tail_pause_secs: f32,
+
     /// Seconds of silence appended to a final-pass piece (streaming models)
     /// that ends mid-speech, as when the key is released right on the last
     /// word: without audio after it the decoder drops or clips that word
@@ -259,6 +285,18 @@ fn default_final_pass_segment_secs() -> f32 {
     20.0
 }
 
+fn default_final_pass_pause_secs() -> f32 {
+    0.45
+}
+
+fn default_final_pass_min_clause_secs() -> f32 {
+    3.0
+}
+
+fn default_final_pass_tail_pause_secs() -> f32 {
+    0.25
+}
+
 fn default_streaming_max_pause_secs() -> f32 {
     2.5
 }
@@ -295,6 +333,9 @@ impl Default for ParakeetConfig {
             corrections_file: None,
             vocabulary_boost: default_vocabulary_boost(),
             final_pass_segment_secs: default_final_pass_segment_secs(),
+            final_pass_pause_secs: default_final_pass_pause_secs(),
+            final_pass_min_clause_secs: default_final_pass_min_clause_secs(),
+            final_pass_tail_pause_secs: default_final_pass_tail_pause_secs(),
             pad_secs: default_pad_secs(),
             cpu: ParakeetCpuConfig::default(),
         }

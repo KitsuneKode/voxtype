@@ -59,6 +59,10 @@ impl TakePreview {
             }
             if let Some(path) = &s.private_marker {
                 let _ = std::fs::write(path, b"1");
+                // The take's finished clauses go with its live words.
+                if let Some(take_dir) = path.parent() {
+                    crate::take_clauses::remove(take_dir);
+                }
             }
             if let Err(e) = std::fs::write(&s.marker, b"1") {
                 tracing::warn!("Cannot publish sensitive field: {e}");

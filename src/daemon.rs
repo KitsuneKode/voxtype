@@ -1769,7 +1769,7 @@ pub struct Daemon {
     state_file_path: Option<PathBuf>,
     pid_file_path: Option<PathBuf>,
     audio_feedback: Option<AudioFeedback>,
-    text_processor: TextProcessor,
+    text_processor: Arc<TextProcessor>,
     /// False while the current recording's `--model` override produces text
     /// that is not known to be English, so English-only cleanup is skipped
     /// for it. See `override_text_is_english`.
@@ -1851,6 +1851,9 @@ pub struct Daemon {
     /// are already complete (see `transcribe::incremental`). Started with
     /// the capture when the final pass is on; consumed at stop.
     incremental_final_pass: Option<crate::transcribe::incremental::IncrementalFinalPass>,
+    /// The current take's `clauses.txt` (see [`crate::take_clauses`]):
+    /// ended, and the file removed, when the take ends or turns private.
+    take_clauses: Option<crate::take_clauses::ClauseHandle>,
     /// The final pass of a stopped on_stop session, started the moment the
     /// mic closes (the live preview is cancelled rather than drained, since
     /// its text would be replaced anyway). Awaited by `end_streaming`;
@@ -2093,8 +2096,11 @@ impl Daemon {
         // Pass the language of the text so filler filtering can skip words
         // that are ordinary vocabulary there rather than disfluencies (#566)
         // and English-only cleanup runs only on English (#696).
-        let text_processor =
-            TextProcessor::new_for_config(&config.text, config.text_language(), &config);
+        let text_processor = Arc::new(TextProcessor::new_for_config(
+            &config.text,
+            config.text_language(),
+            &config,
+        ));
         let profile_vocabularies = config
             .profiles
             .iter()
@@ -2249,6 +2255,7 @@ impl Daemon {
             streaming_final_audio: None,
             streaming_load_task: None,
             incremental_final_pass: None,
+            take_clauses: None,
             final_pass_task: None,
             streaming_recovery_audio: Vec::new(),
             streaming_stop_deadline: None,
@@ -2484,6 +2491,7 @@ impl Daemon {
     /// the time post-processing decides it is private, so none can publish
     /// the file again after this.
     fn forget_private_take(&self) {
+        self.end_take_clauses();
         self.history_forget();
         let runtime = Config::runtime_dir();
         remove_last_take(&runtime);
@@ -2555,6 +2563,17 @@ impl Daemon {
         });
     }
 
+    /// No more clauses for the take, and its `clauses.txt` is gone: it is
+    /// over or private.
+    fn end_take_clauses(&self) {
+        if let Some(clauses) = &self.take_clauses {
+            clauses.end();
+        }
+        if let Some(take) = &self.take {
+            crate::take_clauses::remove(&take.dir);
+        }
+    }
+
     /// The take is over: its one `take_outcome` line goes to its timing
     /// record, with the speech the VAD finds in its audio (on the CPU, off
     /// the delivery's path). Counts only: no text and no audio leave the
@@ -2566,6 +2585,8 @@ impl Daemon {
         let Some(take) = &self.take else {
             return;
         };
+        // The take's clauses were for its cleanup, which is over.
+        self.end_take_clauses();
         self.note_focus_counts();
         let mut counts = {
             let mut held = self.take_counts.lock().unwrap_or_else(|e| e.into_inner());
@@ -2705,11 +2726,11 @@ impl Daemon {
         self.config = next;
         self.model_manager = (self.config.engine == crate::config::TranscriptionEngine::Whisper)
             .then(|| ModelManager::new(&self.config.whisper, self.config_path.clone()));
-        self.text_processor = TextProcessor::new_for_config(
+        self.text_processor = Arc::new(TextProcessor::new_for_config(
             &self.config.text,
             self.config.text_language(),
             &self.config,
-        );
+        ));
         tracing::info!(language = ?self.config.active_language(), "Tray language applied for next dictation");
         true
     }
@@ -3365,6 +3386,11 @@ impl Daemon {
                 self.touch_transcriber_used();
                 if state.is_streaming() {
                     self.active_transcriber = Some(t.clone());
+                    // The take started while the model loaded: its final
+                    // pass can decode clauses from now on.
+                    if let Some(pass) = &self.incremental_final_pass {
+                        pass.attach(t.clone());
+                    }
                 }
                 t
             }
@@ -3594,15 +3620,11 @@ impl Daemon {
         transcriber: Arc<dyn Transcriber>,
         incremental: Option<crate::transcribe::incremental::IncrementalFinalPass>,
     ) {
+        // The take's terms as they are now (Shuush may have written its
+        // terms_file after the key went down). Background clauses decoded
+        // with other terms are decoded again by `finish`, at their cuts.
         let vocabulary = self.active_profile_vocabulary_terms();
-        let incremental = if transcriber.set_profile_vocabulary(&vocabulary) {
-            if let Some(pass) = incremental {
-                pass.abandon();
-            }
-            None
-        } else {
-            incremental
-        };
+        transcriber.set_profile_vocabulary(&vocabulary);
         let sample_rate = self.config.audio.sample_rate;
         let secs = captured.len() as f32 / sample_rate as f32;
         let captured = Arc::new(captured);
@@ -3616,11 +3638,13 @@ impl Daemon {
             // decode retries only the rest, never the whole take again.
             let (parts, rest, first) = match incremental {
                 Some(pass) => {
-                    let done = pass.finish(captured.clone()).await;
+                    let done = pass.finish(transcriber.clone(), captured.clone()).await;
                     let times = done.times;
                     stages.final_pass_wait_ms = Some(ms(times.wait));
                     stages.final_pass_decode_ms = Some(ms(times.decode));
                     stages.final_pass_pieces = Some(times.pieces as u32);
+                    stages.final_pass_redecoded = Some(times.redecoded as u32);
+                    stages.final_pass_tail_decoded = Some(times.tail_decoded);
                     stages.final_pass_tail_secs =
                         Some(times.tail_samples as f32 / sample_rate as f32);
                     let rest = if done.committed == 0 {
@@ -4125,26 +4149,98 @@ impl Daemon {
         if let Some(old) = self.incremental_final_pass.take() {
             old.abandon();
         }
-        let segment_secs = self
-            .config
-            .parakeet
-            .as_ref()
-            .map_or(0.0, |p| p.final_pass_segment_secs);
+        let Some(parakeet) = self.config.parakeet.as_ref() else {
+            return chunk_rx;
+        };
+        let segment_secs = parakeet.final_pass_segment_secs;
+        let rule = crate::transcribe::incremental::PauseRule {
+            pause_secs: parakeet.final_pass_pause_secs,
+            tail_secs: parakeet.final_pass_tail_pause_secs,
+            min_clause_secs: parakeet.final_pass_min_clause_secs,
+        };
         let on_stop = self.config.output.streaming_commit == StreamingCommit::OnStop;
-        let transcriber = self.transcriber_preloaded.clone();
-        match transcriber {
-            Some(t) if on_stop && segment_secs > 0.0 && self.final_pass_enabled() => {
-                let (pass, rx) = crate::transcribe::incremental::IncrementalFinalPass::start(
-                    chunk_rx,
-                    t,
-                    self.config.audio.sample_rate,
-                    segment_secs,
-                );
-                self.incremental_final_pass = Some(pass);
-                rx
-            }
-            _ => chunk_rx,
+        if !on_stop
+            || !self.final_pass_enabled()
+            || (segment_secs <= 0.0 && rule.pause_secs <= 0.0 && rule.tail_secs <= 0.0)
+        {
+            return chunk_rx;
         }
+        // Without a model yet (it loads while the take records) the worker
+        // records until `complete_streaming_load` attaches it.
+        let hooks = crate::transcribe::incremental::Hooks {
+            refresh: self.profile_vocabulary_refresh(),
+            clause: self.take_clause_sink(),
+            wait: None,
+        };
+        let (pass, rx) = crate::transcribe::incremental::IncrementalFinalPass::start(
+            chunk_rx,
+            self.transcriber_preloaded.clone(),
+            self.config.audio.sample_rate,
+            segment_secs,
+            rule,
+            hooks,
+        );
+        self.incremental_final_pass = Some(pass);
+        rx
+    }
+
+    /// For the final pass's background clauses: read the take's profile
+    /// vocabulary again when its `terms_file` changed or the take's profile
+    /// did (Shuush writes both after the key went down), as the stop does,
+    /// so the clauses are rescored with the terms the stop will use.
+    fn profile_vocabulary_refresh(&self) -> Option<crate::transcribe::incremental::Refresh> {
+        let profiles = self.config.profiles.clone();
+        let frozen = self.frozen.is_some();
+        let initial = self.recording_profile.clone();
+        let last = std::sync::Mutex::new(None::<(Option<String>, Option<std::time::SystemTime>)>);
+        Some(Arc::new(move |t: &dyn Transcriber| {
+            let name = (!frozen)
+                .then(read_profile_override)
+                .flatten()
+                .or_else(|| initial.clone());
+            let vocabulary = name
+                .as_ref()
+                .and_then(|n| profiles.get(n))
+                .map(|p| p.vocabulary.clone());
+            let stamp = vocabulary
+                .as_ref()
+                .and_then(|v| v.terms_file.as_deref())
+                .and_then(terms_file_stamp);
+            let key = (name, stamp);
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() == Some(&key) {
+                return;
+            }
+            let terms: Vec<VocabularyTerm> = vocabulary
+                .and_then(|v| Vocabulary::load(&v).ok())
+                .map(|v| v.entries().cloned().collect())
+                .unwrap_or_default();
+            t.set_profile_vocabulary(&terms);
+            *last = Some(key);
+        }))
+    }
+
+    /// Where the final pass's committed clauses go for Shuush
+    /// (`takes/<id>/clauses.txt`, see [`crate::take_clauses`]): only for a
+    /// Shuush take that is not private.
+    fn take_clause_sink(&mut self) -> Option<crate::transcribe::incremental::ClauseSink> {
+        if let Some(old) = self.take_clauses.take() {
+            old.end();
+        }
+        let take = self.take.clone()?;
+        if self.take_is_private() {
+            return None;
+        }
+        let processor = self.text_processor.clone();
+        let english = self.session_text_is_english;
+        let (file, handle) = crate::take_clauses::ClauseFile::new(
+            take,
+            &Config::runtime_dir(),
+            Box::new(move |text: &str| processor.process_recording(text, None, english)),
+        );
+        handle.watch();
+        self.take_clauses = Some(handle);
+        Some(Box::new(move |clause: &str| file.push(clause)))
     }
 
     /// Drop the final pass work of the current session (cancel/teardown).
@@ -10292,7 +10388,7 @@ impl Daemon {
                                     if let Err(e) = s.commit_segment(
                                         chain,
                                         &text,
-                                        Some((&self.text_processor, vocabulary)),
+                                        Some((&*self.text_processor, vocabulary)),
                                         self.config.output.pre_output_command.as_deref(),
                                         self.config.output.post_output_command.as_deref(),
                                     ).await {
@@ -10323,7 +10419,7 @@ impl Daemon {
                                         chain,
                                         backspace,
                                         &text,
-                                        Some((&self.text_processor, vocabulary)),
+                                        Some((&*self.text_processor, vocabulary)),
                                         self.config.output.pre_output_command.as_deref(),
                                         self.config.output.post_output_command.as_deref(),
                                     ).await {
@@ -11167,9 +11263,11 @@ while True:
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let (pass, mut forwarded) = crate::transcribe::incremental::IncrementalFinalPass::start(
             rx,
-            model.clone(),
+            Some(model.clone()),
             16_000,
             2.0,
+            crate::transcribe::incremental::PauseRule::OFF,
+            Default::default(),
         );
         tokio::spawn(async move { while forwarded.recv().await.is_some() {} });
         let audio = vec![0.1f32; 16_000 * 4];
@@ -11798,7 +11896,7 @@ while True:
                     .commit_segment(
                         &chain,
                         segment,
-                        Some((&daemon.text_processor, vocabulary)),
+                        Some((&*daemon.text_processor, vocabulary)),
                         None,
                         None,
                     )

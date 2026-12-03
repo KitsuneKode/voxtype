@@ -103,6 +103,7 @@ pub mod recent_takes;
 pub mod setup;
 pub mod state;
 pub mod status_json;
+pub mod take_clauses;
 pub mod take_counts;
 #[cfg(all(test, unix))]
 pub(crate) mod test_support;

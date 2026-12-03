@@ -2499,6 +2499,39 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     .for_engine("parakeet")
     .gated("parakeet"),
     spec(
+        "parakeet.final_pass_pause_secs",
+        "parakeet",
+        "final_pass_pause_secs",
+        KeyType::Float { min: 0.0, max: 10.0 },
+        "Advanced",
+        "Final pass clause pause",
+        "Silence after speech that ends a clause: each finished clause is decoded in the background while you keep speaking. 0 = no pause cuts.",
+    )
+    .for_engine("parakeet")
+    .gated("parakeet"),
+    spec(
+        "parakeet.final_pass_min_clause_secs",
+        "parakeet",
+        "final_pass_min_clause_secs",
+        KeyType::Float { min: 0.0, max: 60.0 },
+        "Advanced",
+        "Final pass shortest clause",
+        "A clause shorter than this waits for the next pause and is decoded with what follows.",
+    )
+    .for_engine("parakeet")
+    .gated("parakeet"),
+    spec(
+        "parakeet.final_pass_tail_pause_secs",
+        "parakeet",
+        "final_pass_tail_pause_secs",
+        KeyType::Float { min: 0.0, max: 10.0 },
+        "Advanced",
+        "Final pass end pause",
+        "Silence after which the take so far is decoded as if the key came up, so a stop after a pause needs no decode. 0 = off.",
+    )
+    .for_engine("parakeet")
+    .gated("parakeet"),
+    spec(
         "parakeet.pad_secs",
         "parakeet",
         "pad_secs",
@@ -3962,6 +3995,9 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
             json!(pk().streaming_final_pass_skip_when_clean)
         }
         "parakeet.final_pass_segment_secs" => json!(pk().final_pass_segment_secs),
+        "parakeet.final_pass_pause_secs" => json!(pk().final_pass_pause_secs),
+        "parakeet.final_pass_min_clause_secs" => json!(pk().final_pass_min_clause_secs),
+        "parakeet.final_pass_tail_pause_secs" => json!(pk().final_pass_tail_pause_secs),
         "parakeet.pad_secs" => json!(pk().pad_secs),
         "parakeet.vocabulary_file" => match &pk().vocabulary_file {
             Some(p) => json!(p.to_string_lossy()),

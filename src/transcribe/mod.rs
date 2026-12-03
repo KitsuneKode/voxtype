@@ -216,6 +216,14 @@ pub trait Transcriber: Send + Sync {
         false
     }
 
+    /// Changes whenever the terms a decode is rescored with change (the
+    /// profile's, or a vocabulary file's), so a decode made before can be
+    /// told apart from one made now. Constant for engines without acoustic
+    /// vocabulary.
+    fn vocabulary_generation(&self) -> u64 {
+        0
+    }
+
     /// Streaming-capable view of this transcriber, if it supports streaming.
     ///
     /// Returns `None` by default. Streaming-capable backends override this to

@@ -169,6 +169,14 @@ pub struct Stages {
     /// Seconds of audio left for the decode at the stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_pass_tail_secs: Option<f32>,
+    /// Background pieces decoded again at the stop: the take's vocabulary
+    /// changed after they were decoded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_pass_redecoded: Option<u32>,
+    /// Whether the stop decoded that tail; `false` when the tail was ready
+    /// (decoded in the pause before the stop) or had no speech.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_pass_tail_decoded: Option<bool>,
 }
 
 impl Stages {

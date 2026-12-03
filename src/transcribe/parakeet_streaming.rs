@@ -263,6 +263,10 @@ impl Transcriber for ParakeetStreamingTranscriber {
         true
     }
 
+    fn vocabulary_generation(&self) -> u64 {
+        self.vocabulary.generation()
+    }
+
     fn runtime_metadata(&self) -> super::RuntimeMetadata {
         super::RuntimeMetadata {
             backend: Some(self.backend.to_string()),

@@ -170,6 +170,8 @@ struct Cache {
     stamps: Option<(Option<SystemTime>, Option<SystemTime>)>,
     profile_terms: Vec<VocabularyTerm>,
     terms: Arc<Vec<Term>>,
+    /// Bumped whenever `terms` is rebuilt.
+    generation: u64,
 }
 
 fn modified(path: &Option<PathBuf>) -> Option<SystemTime> {
@@ -223,6 +225,14 @@ impl TermSource {
         cache.terms.clone()
     }
 
+    /// Changes whenever the terms change (see
+    /// [`crate::transcribe::Transcriber::vocabulary_generation`]).
+    pub fn generation(&self) -> u64 {
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        self.refresh(&mut cache);
+        cache.generation
+    }
+
     fn refresh(&self, cache: &mut Cache) {
         let stamps = (
             modified(&self.vocabulary_file),
@@ -235,6 +245,9 @@ impl TermSource {
                 &cache.profile_terms,
             );
             tracing::info!("Parakeet vocabulary: loaded {} terms", terms.len());
+            if *cache.terms != terms {
+                cache.generation += 1;
+            }
             cache.terms = Arc::new(terms);
             cache.stamps = Some(stamps);
         }

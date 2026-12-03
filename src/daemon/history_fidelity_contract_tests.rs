@@ -50,7 +50,7 @@ fn fidelity_daemon(root: &Path) -> Daemon {
     // Deliberate ordinary postprocessing, not an alteration of ASR/ground truth.
     daemon.config.text.replacements.insert("world".into(), "HISTORYTRANSFORM".into());
     daemon.config.text.replacements.insert("words".into(), "HISTORYTRANSFORM".into());
-    daemon.text_processor = crate::text::TextProcessor::new(&daemon.config.text);
+    daemon.text_processor = std::sync::Arc::new(crate::text::TextProcessor::new(&daemon.config.text));
     daemon
 }
 

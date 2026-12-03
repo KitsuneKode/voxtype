@@ -430,6 +430,10 @@ name = "final_pass_segments"
 required-features = ["parakeet"]
 
 [[example]]
+name = "pause_final_pass"
+required-features = ["parakeet"]
+
+[[example]]
 name = "final_pass_bench"
 required-features = ["parakeet"]
 
