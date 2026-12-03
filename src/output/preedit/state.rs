@@ -2515,4 +2515,176 @@ mod tests {
         let back = activate_with(&mut ime, "0xa", "");
         assert_eq!(back.first(), Some(&Request::Preedit(newest.clone())));
     }
+
+    // ---- audit of in-field live text, 2026-12-03 ----
+
+    /// Alt+Tab to another app whose field happens to end with the same
+    /// words, and back: nothing is shown or removed in the other app, and
+    /// the take's field gets its words back with what it kept removed.
+    #[test]
+    fn alt_tab_away_and_back_touches_only_the_takes_field() {
+        let mut ours = Chromium::new("Ask: ");
+        let mut theirs = Chromium::new("notes: hello there");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut ours, "0xa");
+        for t in ["hello", "hello there"] {
+            let requests = ime.set(t);
+            exchange(&mut ime, &mut ours, requests);
+        }
+        go_away(&mut ime, &mut ours);
+        theirs.changed = true;
+        come_back(&mut ime, &mut theirs, "0xb");
+        assert!(ime.set("hello there again").is_empty());
+        assert_eq!(theirs.before, "notes: hello there");
+        assert_eq!(theirs.composing, "");
+        theirs.blur();
+        leave(&mut ime);
+        come_back(&mut ime, &mut ours, "0xa");
+        assert_eq!(ours.before, "Ask: ");
+        assert_eq!(ours.composing, "hello there again");
+        assert_eq!(theirs.before, "notes: hello there");
+        // The take ending while the other app has the focus: nothing goes there.
+        go_away(&mut ime, &mut ours);
+        come_back(&mut ime, &mut theirs, "0xb");
+        assert_eq!(
+            ime.commit_to("Hello.", Some("0xa")).0,
+            CommitOutcome::NotActive
+        );
+        assert_eq!(theirs.before, "notes: hello there");
+    }
+
+    /// A terminal takes the focus (it has no text-input: only a
+    /// deactivation), words keep coming, and the field comes back.
+    #[test]
+    fn a_terminal_and_back_leaves_no_residue() {
+        let mut field = Chromium::new("");
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        come_back(&mut ime, &mut field, "0xa");
+        let requests = ime.set("one two");
+        exchange(&mut ime, &mut field, requests);
+        go_away(&mut ime, &mut field);
+        assert!(ime.set("one two three").is_empty());
+        assert!(!ime.words_in_field());
+        come_back(&mut ime, &mut field, "0xa");
+        assert_eq!(field.before, "");
+        assert_eq!(field.composing, "one two three");
+        // Had the take ended in the terminal, nothing would go there.
+        go_away(&mut ime, &mut field);
+        assert_eq!(ime.commit("x").0, CommitOutcome::NotActive);
+    }
+
+    /// A password field appears mid-take in the take's window: the words
+    /// leave the field and stay out while it is hidden, nothing kept is
+    /// removed from it, and no probe is shown into it.
+    #[test]
+    fn a_password_field_mid_take_never_shows_or_loses_text() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set("secret words");
+        leave(&mut ime);
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::ContentHidden(true));
+        ime.on_event(Event::Surrounding {
+            text: "secret words".into(),
+            cursor: 12,
+        });
+        let requests = ime.on_event(Event::Done);
+        assert!(requests.is_empty(), "{requests:?}");
+        assert!(ime.set("secret words more").is_empty());
+        assert!(ime.field().is_none());
+        assert!(ime.sensitive());
+        // It turns back into a plain field: the words show again.
+        ime.on_event(Event::ContentHidden(false));
+        let requests = ime.on_event(Event::Done);
+        assert!(requests.contains(&Request::Preedit("secret words more".into())));
+    }
+
+    /// A five-minute take whose words the field kept, after text of the
+    /// owner's: the field's report is cut to 4000 bytes, and the words are
+    /// still removed, and only they.
+    #[test]
+    fn a_long_kept_take_is_removed_from_a_cut_report() {
+        let owner_text = format!("{} ", "owner's earlier words".repeat(30));
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", &owner_text);
+        let words = take_of(3800);
+        ime.set(&words);
+        leave(&mut ime);
+        let full = format!("{owner_text}{words}");
+        let cut = &full[full.len() - 3998..];
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        let requests = report_now(&mut ime, cut, "\n\n");
+        assert_eq!(
+            requests.first(),
+            Some(&Request::DeleteBefore(words.len() as u32))
+        );
+        // Text that is not the words, cut the same way, stays.
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", &owner_text);
+        ime.set(&words);
+        leave(&mut ime);
+        let edited = format!("{owner_text}{words} and the owner's own");
+        let cut = &edited[edited.len() - 3998..];
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        let requests = report_now(&mut ime, cut, "\n\n");
+        assert!(!requests
+            .iter()
+            .any(|r| matches!(r, Request::DeleteBefore(_))));
+    }
+
+    /// A very fast stop: the final text replaces whatever shows (the probe,
+    /// or words held by the pace), and nothing held is sent after it.
+    #[test]
+    fn a_fast_stop_commits_once_and_sends_nothing_after() {
+        let t0 = Instant::now();
+        let mut ime = Ime::new();
+        ime.at(t0);
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set_at(&take_of(2000));
+        assert!(ime.set_at(&take_of(2050)).is_empty());
+        let (outcome, requests) = ime.commit("Final.");
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert!(requests.contains(&Request::CommitString("Final.".into())));
+        ime.at(t0 + Duration::from_secs(5));
+        assert!(ime.tick().is_empty());
+        assert_eq!(ime.deadline(), None);
+        // Stopped while the probe waited: it goes in the same commit.
+        let mut ime = Ime::new();
+        ime.at(t0);
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set("words");
+        leave(&mut ime);
+        activated_in(&mut ime, "0xa");
+        let (_, requests) = ime.commit("Final.");
+        assert_eq!(requests[0], Request::Preedit(String::new()));
+        assert!(ime.tick().is_empty());
+        assert_eq!(ime.deadline(), None);
+    }
+
+    /// A launcher (a shell panel) takes the keys mid-take and the owner
+    /// types into it: no words or probe there, and its text is never read
+    /// as the take's field.
+    #[test]
+    fn a_launcher_mid_take_gets_nothing() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        activate_with(&mut ime, "0xa", "");
+        ime.set("words");
+        leave(&mut ime);
+        assert!(activated_in(&mut ime, "panel").is_empty());
+        let requests = report_now(&mut ime, "words", "");
+        assert!(requests.is_empty(), "{requests:?}");
+        assert!(ime.field().is_none());
+        assert!(ime.lost_pending(), "still owed by the take's field");
+    }
 }
