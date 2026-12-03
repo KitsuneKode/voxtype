@@ -43,6 +43,110 @@ pub(super) struct Take {
     pub external: bool,
     /// `record start --no-osd`, read when the take started.
     pub no_osd: bool,
+    /// Its clauses decoded while it recorded (see [`BackgroundPass`]).
+    pub background: Option<QueuedPass>,
+}
+
+/// The final pass's background clauses for a take recorded while another
+/// is still being transcribed or delivered, so a queued take too has only
+/// its last clause left when its turn comes. Same decisions and decodes as
+/// a primary take's (`transcribe::incremental`), on the same model, with
+/// two differences: a decode waits while the primary take's own final pass
+/// runs (that take's text comes first), and the take's vocabulary is not
+/// set from here (the model's is the primary take's then); clauses decoded
+/// with other terms are decoded again at the take's turn.
+pub(super) struct BackgroundPass {
+    /// The loaded model, kept current by the daemon.
+    pub model: Arc<Mutex<Option<Arc<dyn Transcriber>>>>,
+    /// The primary take's final pass is decoding.
+    pub busy: Arc<std::sync::atomic::AtomicBool>,
+    pub sample_rate: u32,
+    pub segment_secs: f32,
+    pub rule: crate::transcribe::incremental::PauseRule,
+    pub text: Arc<crate::text::TextProcessor>,
+    pub english: bool,
+}
+
+impl BackgroundPass {
+    fn start(
+        &self,
+        chunks: mpsc::Receiver<Vec<f32>>,
+        identity: Option<&TakeIdentity>,
+    ) -> (mpsc::Receiver<Vec<f32>>, QueuedPass) {
+        let (file, clauses) = match identity.filter(|t| !t.private()) {
+            Some(take) => {
+                let text = self.text.clone();
+                let english = self.english;
+                // The take's directory is `<runtime>/takes/<id>`.
+                let runtime = take
+                    .dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .map_or_else(Config::runtime_dir, Path::to_path_buf);
+                let (file, handle) = crate::take_clauses::ClauseFile::new(
+                    take.clone(),
+                    &runtime,
+                    Box::new(move |raw: &str| text.process_recording(raw, None, english)),
+                );
+                handle.watch();
+                (Some(file), Some(handle))
+            }
+            None => (None, None),
+        };
+        let busy = self.busy.clone();
+        let hooks = crate::transcribe::incremental::Hooks {
+            refresh: None,
+            clause: file.map(|f| {
+                Box::new(move |c: &str| f.push(c)) as crate::transcribe::incremental::ClauseSink
+            }),
+            wait: Some(Arc::new(move || busy.load(std::sync::atomic::Ordering::SeqCst))),
+        };
+        let (pass, rx) = crate::transcribe::incremental::IncrementalFinalPass::start(
+            chunks,
+            lock(&self.model).clone(),
+            self.sample_rate,
+            self.segment_secs,
+            self.rule,
+            hooks,
+        );
+        (
+            rx,
+            QueuedPass {
+                pass: Some(pass),
+                clauses,
+            },
+        )
+    }
+}
+
+/// A queued take's background pass and clause file. Dropped unused (the
+/// take was cancelled, or the daemon is going away), it stops the one and
+/// removes the other.
+pub(super) struct QueuedPass {
+    pass: Option<crate::transcribe::incremental::IncrementalFinalPass>,
+    clauses: Option<crate::take_clauses::ClauseHandle>,
+}
+
+impl QueuedPass {
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        Option<crate::transcribe::incremental::IncrementalFinalPass>,
+        Option<crate::take_clauses::ClauseHandle>,
+    ) {
+        (self.pass.take(), self.clauses.take())
+    }
+}
+
+impl Drop for QueuedPass {
+    fn drop(&mut self) {
+        if let Some(pass) = self.pass.take() {
+            pass.abandon();
+        }
+        if let Some(clauses) = self.clauses.take() {
+            clauses.end();
+        }
+    }
 }
 
 impl Take {
@@ -293,6 +397,7 @@ struct Recording {
     no_osd: bool,
     tracker: Option<audio::levels::SpeechTracker>,
     media: Option<recording_media::Lease>,
+    background: Option<QueuedPass>,
 }
 
 pub(super) struct CaptureServices {
@@ -300,6 +405,8 @@ pub(super) struct CaptureServices {
     pub levels: Option<audio::levels::LevelHub>,
     pub media: recording_media::Media,
     pub feedback: Option<audio::feedback::Player>,
+    /// Off unless the daemon's final pass decodes clauses in the background.
+    pub background: Option<BackgroundPass>,
 }
 impl CaptureServices {
     fn play(&self, event: SoundEvent) {
@@ -518,6 +625,13 @@ impl Inputs {
                     let media = services.media.acquire(&config.audio).await;
                     let mut capture = services.mic.capture(&config.audio)?;
                     let chunks = capture.start().await?;
+                    let (chunks, background) = match &services.background {
+                        Some(b) => {
+                            let (chunks, pass) = b.start(chunks, identity.as_ref());
+                            (chunks, Some(pass))
+                        }
+                        None => (chunks, None),
+                    };
                     let tracker = external
                         .then_some(config.audio.external_trigger_silence_timeout_secs)
                         .flatten()
@@ -547,6 +661,7 @@ impl Inputs {
                         started: Instant::now(),
                         tracker,
                         media,
+                        background,
                     })
                 }
                 .await;
@@ -613,6 +728,7 @@ impl Inputs {
                         external: r.external,
                         no_osd: r.no_osd,
                         model: r.model,
+                        background: r.background.take(),
                     });
                     end_recording_notification(
                         "Recording Stopped",
@@ -789,6 +905,7 @@ mod tests {
             started: Instant::now(),
             external: false,
             no_osd: false,
+            background: None,
         }
     }
 
@@ -932,5 +1049,72 @@ mod tests {
         queue.change(|q| q.recording = false);
         assert_eq!(read_state(), "idle");
         assert!(!queue.accepting_overlap());
+    }
+
+    /// A queued take decodes its clauses while it records, waits while the
+    /// primary take's final pass runs, writes them to its own take's
+    /// `clauses.txt`, and a cancel (dropping it) stops the pass and removes
+    /// the file.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_take_decodes_its_clauses_while_it_records() {
+        struct Len(std::sync::atomic::AtomicUsize);
+        impl Transcriber for Len {
+            fn transcribe(&self, audio: &[f32]) -> std::result::Result<String, crate::error::TranscribeError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(format!("clause of {} samples.", audio.len()))
+            }
+        }
+        let rt = tempfile::tempdir().unwrap();
+        std::fs::write(rt.path().join("take_id"), "41").unwrap();
+        let dir = rt.path().join("takes/41");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("privacy"), "known:atspi").unwrap();
+        let identity = TakeIdentity::capture(rt.path()).unwrap();
+        let model = Arc::new(Len(Default::default()));
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let background = BackgroundPass {
+            model: Arc::new(Mutex::new(Some(model.clone() as Arc<dyn Transcriber>))),
+            busy: busy.clone(),
+            sample_rate: 16_000,
+            segment_secs: 20.0,
+            rule: crate::transcribe::incremental::PauseRule {
+                pause_secs: 0.45,
+                tail_secs: 0.25,
+                min_clause_secs: 3.0,
+            },
+            text: Arc::new(crate::text::TextProcessor::new(&Default::default())),
+            english: true,
+        };
+        let (tx, rx) = mpsc::channel(256);
+        let (_forwarded, pass) = background.start(rx, Some(&identity));
+        let speech = |secs: f32| (0..(secs * 16_000.0) as usize).map(|i| 0.3 * (i as f32 * 0.07).sin());
+        let hush = |secs: f32| (0..(secs * 16_000.0) as usize).map(|i| 0.0005 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0));
+        let audio: Vec<f32> = hush(0.3).chain(speech(3.5)).chain(hush(0.8)).chain(speech(1.0)).collect();
+        let mut fed = 0;
+        let mut feed = |upto: f32, tx: mpsc::Sender<Vec<f32>>| {
+            let end = ((upto * 16_000.0) as usize).min(audio.len());
+            let chunks: Vec<Vec<f32>> = audio[fed..end].chunks(1600).map(<[f32]>::to_vec).collect();
+            fed = end;
+            async move {
+                for c in chunks {
+                    tx.send(c).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        // The primary take's final pass is running: nothing is decoded.
+        feed(4.8, tx.clone()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // It is done: the clause is decoded and published for this take.
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        feed(5.6, tx.clone()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let file = dir.join(crate::take_clauses::FILE);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written}");
+        // Cancelled: the pass and the file go with it.
+        drop(pass);
+        assert!(!file.exists());
     }
 }

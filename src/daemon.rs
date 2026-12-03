@@ -1611,6 +1611,23 @@ fn read_model_override() -> Option<String> {
 /// Result type for transcription task
 type TranscriptionResult = std::result::Result<String, crate::error::TranscribeError>;
 
+/// Raised while a final pass decodes; lowered when its task ends, however
+/// it ends (an aborted task drops it too).
+struct BusyFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl BusyFlag {
+    fn raise(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(flag.clone())
+    }
+}
+
+impl Drop for BusyFlag {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A running final pass: its text (none when it failed) and the audio it decoded.
 /// The final pass's text (see [`final_pass_text`]) and the audio it decoded.
 /// A dictation's text kept as context for the next one's cleanup.
@@ -1854,6 +1871,13 @@ pub struct Daemon {
     /// The current take's `clauses.txt` (see [`crate::take_clauses`]):
     /// ended, and the file removed, when the take ends or turns private.
     take_clauses: Option<crate::take_clauses::ClauseHandle>,
+    /// `transcriber_preloaded` for the intake's queued takes, which decode
+    /// their clauses in the background with it (`take_queue::BackgroundPass`).
+    preloaded_shared: Arc<std::sync::Mutex<Option<Arc<dyn Transcriber>>>>,
+    /// A final pass is decoding: a queued take's background decodes wait.
+    final_pass_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// The background pass of the queued take being delivered.
+    queued_final_pass: Option<crate::transcribe::incremental::IncrementalFinalPass>,
     /// The final pass of a stopped on_stop session, started the moment the
     /// mic closes (the live preview is cancelled rather than drained, since
     /// its text would be replaced anyway). Awaited by `end_streaming`;
@@ -2256,6 +2280,9 @@ impl Daemon {
             streaming_load_task: None,
             incremental_final_pass: None,
             take_clauses: None,
+            preloaded_shared: Arc::default(),
+            final_pass_busy: Arc::default(),
+            queued_final_pass: None,
             final_pass_task: None,
             streaming_recovery_audio: Vec::new(),
             streaming_stop_deadline: None,
@@ -3630,7 +3657,9 @@ impl Daemon {
         let captured = Arc::new(captured);
         let transcriber_retry = transcriber.clone();
         let cpu = self.final_pass_cpu_fallback();
+        let busy = BusyFlag::raise(&self.final_pass_busy);
         self.final_pass_task = Some(tokio::spawn(async move {
+            let _busy = busy;
             let started = std::time::Instant::now();
             let ms = |d: Duration| d.as_millis() as u64;
             let mut stages = crate::take_counts::Stages::default();
@@ -4243,9 +4272,52 @@ impl Daemon {
         Some(Box::new(move |clause: &str| file.push(clause)))
     }
 
+    /// Keep the intake's copy of `transcriber_preloaded` current.
+    fn share_preloaded_model(&self) {
+        let mut shared = self
+            .preloaded_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let same = match (&*shared, &self.transcriber_preloaded) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *shared = self.transcriber_preloaded.clone();
+        }
+    }
+
+    /// The background clauses of queued takes: on whenever a primary
+    /// take's would be (see `start_incremental_final_pass`).
+    fn queued_background_pass(&self) -> Option<take_queue::BackgroundPass> {
+        let parakeet = self.config.parakeet.as_ref()?;
+        let rule = crate::transcribe::incremental::PauseRule {
+            pause_secs: parakeet.final_pass_pause_secs,
+            tail_secs: parakeet.final_pass_tail_pause_secs,
+            min_clause_secs: parakeet.final_pass_min_clause_secs,
+        };
+        let on = self.config.output.streaming_commit == StreamingCommit::OnStop
+            && self.final_pass_enabled()
+            && parakeet.streaming
+            && (parakeet.final_pass_segment_secs > 0.0 || rule.pause_secs > 0.0 || rule.tail_secs > 0.0);
+        on.then(|| take_queue::BackgroundPass {
+            model: self.preloaded_shared.clone(),
+            busy: self.final_pass_busy.clone(),
+            sample_rate: self.config.audio.sample_rate,
+            segment_secs: parakeet.final_pass_segment_secs,
+            rule,
+            text: self.text_processor.clone(),
+            english: self.session_text_is_english,
+        })
+    }
+
     /// Drop the final pass work of the current session (cancel/teardown).
     fn abandon_final_pass(&mut self) {
         if let Some(pass) = self.incremental_final_pass.take() {
+            pass.abandon();
+        }
+        if let Some(pass) = self.queued_final_pass.take() {
             pass.abandon();
         }
         if let Some(task) = self.final_pass_task.take() {
@@ -8032,9 +8104,47 @@ impl Daemon {
             .and_then(|name| self.profile_vocabularies.get(name))
             .map(|vocabulary| vocabulary.entries().cloned().collect())
             .unwrap_or_default();
-        self.transcription_task = Some(tokio::task::spawn_blocking(move || {
-            transcribe_with_cpu_fallback(first, &cpu, &config, &samples, &vocabulary)
-        }));
+        let queued = self.queued_final_pass.take();
+        let busy = BusyFlag::raise(&self.final_pass_busy);
+        match (queued, first) {
+            // A queued take whose clauses were decoded while it recorded:
+            // only what they had not reached is left (as a primary take's
+            // final pass), on the model they were decoded with.
+            (Some(pass), Ok(t)) if model_override.is_none() => {
+                self.transcription_task = Some(tokio::spawn(async move {
+                    let _busy = busy;
+                    let samples = Arc::new(samples);
+                    let done = pass.finish(t.clone(), samples.clone()).await;
+                    tracing::debug!(
+                        "Queued take: {} background clause(s), tail {}",
+                        done.times.pieces,
+                        if done.times.tail_decoded { "decoded" } else { "ready" }
+                    );
+                    match done.rest {
+                        Ok(rest) => Ok(crate::transcribe::incremental::Finished::text(
+                            done.parts, &rest,
+                        )),
+                        // Decode the whole take as before, CPU fallback included.
+                        Err(_) => tokio::task::spawn_blocking(move || {
+                            transcribe_with_cpu_fallback(Ok(t), &cpu, &config, &samples, &vocabulary)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(crate::error::TranscribeError::InferenceFailed(e.to_string()))
+                        }),
+                    }
+                }));
+            }
+            (queued, first) => {
+                if let Some(pass) = queued {
+                    pass.abandon();
+                }
+                self.transcription_task = Some(tokio::task::spawn_blocking(move || {
+                    let _busy = busy;
+                    transcribe_with_cpu_fallback(first, &cpu, &config, &samples, &vocabulary)
+                }));
+            }
+        }
     }
 
     /// Start transcription task (non-blocking, stores JoinHandle for later completion)
@@ -9811,6 +9921,7 @@ impl Daemon {
                 levels: self.level_hub.clone(),
                 media: self.media.clone(),
                 feedback: self.audio_feedback.as_ref().map(|f| f.player.clone()),
+                background: self.queued_background_pass(),
             },
         ))));
 
@@ -9832,7 +9943,11 @@ impl Daemon {
         let mut intake_died = false;
 
         loop {
+            self.share_preloaded_model();
             if state.is_idle() {
+                if let Some(pass) = self.queued_final_pass.take() {
+                    pass.abandon();
+                }
                 self.drop_cpu_fallback();
                 self.frozen = None;
                 // A take that ended without saying how still gets its one
@@ -9843,6 +9958,11 @@ impl Daemon {
                 self.streaming_preview = None;
                 if let Some(take) = queue.next_for_delivery() {
                     tracing::debug!(sequence = take.sequence, "Processing queued dictation");
+                    if let Some(background) = take.background {
+                        let (pass, clauses) = background.into_parts();
+                        self.queued_final_pass = pass;
+                        self.take_clauses = clauses;
+                    }
                     self.take = take.identity;
                     self.pre_roll_samples = take.prefix;
                     self.release_tail_samples = take.tail;

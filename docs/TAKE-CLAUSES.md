@@ -29,6 +29,10 @@ starts on the live preview does not: the final pass changes preview words.
   post-processing marks it private), whether or not another clause comes.
   After that nothing is written for the take again. An `unknown…` verdict
   never gets a file.
+- A take recorded while an earlier one is still being transcribed or
+  delivered (`[audio] queue_dictations`) gets its own file in its own
+  directory, the same way. Its clauses are decoded only while the earlier
+  take's final pass is not running, so they can arrive in a burst.
 - Removed when the take ends: when the daemon writes the take's
   `take_outcome` line, which is after post-processing (Shuush's cleanup) has
   returned. A cancelled take ends the same way; a cancelled queued take's
