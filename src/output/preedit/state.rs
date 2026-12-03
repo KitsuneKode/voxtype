@@ -19,20 +19,22 @@ pub const PREEDIT_MAX_BYTES: usize = MAX_STRING_BYTES;
 const TAIL_STEP: usize = PREEDIT_MAX_BYTES / 4;
 
 /// The least time between two preedit updates of `len` bytes. A field redoes
-/// the whole composition on every update (layout, and in ProseMirror editors a
-/// transaction and a re-render): in T3 Code an update took about 10 ms to reach
-/// the screen early in a take, 30 ms at 1500 characters and 57 ms at 3000,
-/// roughly 9 ms plus 16 µs a byte. Past [`PACE_FROM`] bytes updates are
-/// spaced to keep that under an eighth of the field's time: a 1,200-byte take
-/// still shows every partial (they come every 320 ms), a 3,000-byte one about
-/// every 0.45 s, the longest about every 0.6 s. Nothing is dropped: the newest
-/// text is sent when due.
+/// the whole composition on every update, in Blink's editing code more than
+/// in the page's script. In T3 Code an update took about 10 ms to reach the
+/// screen early in a take, 30 ms at 1500 characters and 57 ms at 3000 (9 ms +
+/// 16 µs a byte); headless Chrome with a ProseMirror editor spent 3 ms + 25 µs
+/// a byte of main-thread time on one (71 ms at 3000, 99 ms at 3900). Past
+/// [`PACE_FROM`] bytes updates are spaced six times the larger estimate
+/// apart: a 1,200-byte take still shows every partial (they come every
+/// 320 ms), a 2,000-byte one every 0.32 s, 3,000 bytes every 0.47 s, the
+/// longest every 0.6 s. Nothing is dropped: the newest text goes when due.
 pub fn preedit_pace(len: usize) -> std::time::Duration {
     if len < PACE_FROM {
         return std::time::Duration::ZERO;
     }
-    let cost_us = 9_000 + 16 * len as u64;
-    std::time::Duration::from_micros(cost_us * 8)
+    let len = len as u64;
+    let cost_us = (9_000 + 16 * len).max(3_000 + 25 * len);
+    std::time::Duration::from_micros(cost_us * 6)
 }
 
 /// Shorter live text is shown as it comes: it costs the field little.
