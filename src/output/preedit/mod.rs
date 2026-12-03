@@ -116,7 +116,9 @@ pub struct Shared {
     pub focus_losses: AtomicU32,
     /// Times words a field kept were removed during the take.
     pub kept_removed: AtomicU32,
-    /// Signalled whenever the two above may have changed.
+    /// What the field said it gained from the take's last commit.
+    pub receipt: Mutex<state::Receipt>,
+    /// Signalled whenever the state above may have changed.
     pub changed: tokio::sync::Notify,
     /// The backend thread is running.
     pub alive: AtomicBool,
@@ -360,6 +362,32 @@ impl PreeditHandle {
                 b.shared.kept_removed.load(Ordering::Acquire),
             )
         })
+    }
+
+    /// Characters of the take's last commit its field shows before the
+    /// cursor, once the field reports its text, waiting at most `limit` for
+    /// that. `None` when it does not say.
+    pub async fn receipt(&self, limit: Duration) -> Option<usize> {
+        let shared = {
+            let backend = self.inner.backend.lock().unwrap_or_else(|e| e.into_inner());
+            backend.as_ref()?.shared.clone()
+        };
+        let wait = async {
+            loop {
+                let changed = shared.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let receipt = *shared.receipt.lock().unwrap_or_else(|e| e.into_inner());
+                if receipt != state::Receipt::Waiting {
+                    return receipt;
+                }
+                changed.await;
+            }
+        };
+        match tokio::time::timeout(limit, wait).await {
+            Ok(state::Receipt::Chars(chars)) => Some(chars),
+            _ => None,
+        }
     }
 
     /// Whether a field of the take's window took the input method during
@@ -677,6 +705,13 @@ impl Driver {
             let (losses, removed) = self.ime.as_ref().map_or((0, 0), Ime::focus_counts);
             self.shared.focus_losses.store(losses, Ordering::Release);
             self.shared.kept_removed.store(removed, Ordering::Release);
+        }
+        if let Some(ime) = &self.ime {
+            *self
+                .shared
+                .receipt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = ime.receipt();
         }
         *self
             .shared

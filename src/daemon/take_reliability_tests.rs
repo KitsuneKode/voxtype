@@ -600,7 +600,11 @@ async fn a_failed_final_pass_with_nothing_streamed_keeps_the_audio() {
     daemon.update_state("streaming");
     let audio = Arc::new(warm_take(pre, pressed));
     daemon.final_pass_task = Some(tokio::spawn(async move {
-        (Err("Failed to allocate memory".to_string()), audio)
+        (
+            Err("Failed to allocate memory".to_string()),
+            audio,
+            Default::default(),
+        )
     }));
     let mut session = Some(StreamingSession::new());
 
@@ -656,7 +660,11 @@ async fn a_failed_final_pass_after_streamed_text_delivers_it_and_keeps_the_audio
     daemon.update_state("streaming");
     let audio = Arc::new(warm_take(pre, pressed));
     daemon.final_pass_task = Some(tokio::spawn(async move {
-        (Err("Failed to allocate memory".to_string()), audio)
+        (
+            Err("Failed to allocate memory".to_string()),
+            audio,
+            Default::default(),
+        )
     }));
     let mut session = StreamingSession::new();
     session.commit_segment_silent("we were saying something");
@@ -799,6 +807,20 @@ impl FakeHyprland {
     fn focus_log(&self) -> Vec<String> {
         self.focus_log.lock().unwrap().clone()
     }
+
+    /// You click into window `address`.
+    fn focus(&self, address: &str) {
+        use std::io::{Read, Write};
+        let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+            .join("hypr/voxtype-test/.socket.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream
+            .write_all(format!("dispatch focuswindow address:{address}").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert_eq!(reply, "ok");
+    }
 }
 
 /// Names a queued take by its audio: `take <first sample>`.
@@ -919,8 +941,175 @@ async fn queued_takes_go_to_their_own_windows_in_order_once() {
                 ["0x1", "0x99", "0x2", "0x99", "0x4", "0x99"],
                 "each take's window is visited for its text and focus comes back"
             );
+            // Each take has exactly one outcome line: the delivered ones
+            // say they went into their own window on a visit, the cancelled
+            // one that it was cancelled.
+            for id in ["1", "2", "4"] {
+                let lines = take_outcomes(&runtime.join("takes").join(id), 1).await;
+                assert_eq!(lines.len(), 1, "take {id}: {lines:?}");
+                assert_eq!(lines[0]["outcome"], "delivered", "take {id}");
+                assert_eq!(lines[0]["target"], "same", "take {id}");
+                assert_eq!(lines[0]["visited"], true, "take {id}");
+                assert_eq!(lines[0]["driver"], "type", "take {id}");
+            }
+            let cancelled = take_outcomes(&runtime.join("takes/3"), 1).await;
+            assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+            assert_eq!(cancelled[0]["outcome"], "cancelled");
             task.abort();
             let _ = task.await;
         })
         .await;
+}
+
+// Every take ends with exactly one `take_outcome` line, whichever way.
+
+/// A daemon that types into windows of a fake Hyprland, its deliveries
+/// recorded, with nothing post-processed and nothing notified.
+fn typing_daemon(root: &Path) -> (Daemon, Arc<std::sync::Mutex<Vec<TestDelivery>>>) {
+    let mut daemon = history_daemon(root);
+    daemon.config.output.mode = crate::config::OutputMode::Type;
+    daemon.config.output.file_path = None;
+    daemon.config.output.wait_for_modifier_release = false;
+    daemon.config.output.notification.on_transcription = false;
+    let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    daemon.test_deliveries = Some(deliveries.clone());
+    std::fs::create_dir_all(Config::runtime_dir()).unwrap();
+    (daemon, deliveries)
+}
+
+/// Take `id` (started in window `0x<id>`) is transcribed as `text` and
+/// handed on; its `take_outcome` lines once it has one.
+async fn deliver_take(daemon: &mut Daemon, id: &str, text: &str) -> Vec<serde_json::Value> {
+    daemon.take = TakeIdentity::capture(&Config::runtime_dir());
+    assert_eq!(daemon.take.as_ref().map(|t| t.id.as_str()), Some(id));
+    daemon.reset_take_counts();
+    daemon.begin_osd_session(&State::Recording {
+        started_at: Instant::now(),
+        model_override: None,
+    });
+    let mut state = State::Transcribing { audio: Vec::new() };
+    daemon
+        .handle_transcription_result(&mut state, Ok(Ok(text.to_string())))
+        .await;
+    let lines = take_outcomes(&Config::runtime_dir().join("takes").join(id), 1).await;
+    // Nothing more comes for it, even once the daemon is idle again.
+    daemon.finish_take_outcome(crate::take_counts::Outcome::Unknown, 0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        take_outcomes(&Config::runtime_dir().join("takes").join(id), 1)
+            .await
+            .len(),
+        1,
+        "take {id} has one line"
+    );
+    lines
+}
+
+/// You switched away during the take and came back before its text was
+/// ready: it goes in, into its own window, with no visit. Another take,
+/// whose window you left for good, is kept for "Bring it back" and says
+/// the focus was elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_says_whether_its_window_had_the_focus_when_its_text_went_in() {
+    const NAME: &str = "daemon::tests::history_contracts::a_take_says_whether_its_window_had_the_focus_when_its_text_went_in";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    no_notifications(root.path());
+    let hyprland = FakeHyprland::start(root.path(), &["0x6", "0x7", "0x99"], "0x6");
+    let (mut daemon, deliveries) = typing_daemon(root.path());
+
+    shuush_starts("6");
+    hyprland.focus("0x99");
+    hyprland.focus("0x6");
+    let lines = deliver_take(&mut daemon, "6", "back in time").await;
+    assert_eq!(deliveries.lock().unwrap().len(), 1);
+    assert_eq!(lines[0]["outcome"], "delivered");
+    assert_eq!(lines[0]["driver"], "type");
+    assert_eq!(lines[0]["target"], "same");
+    assert_eq!(lines[0]["visited"], false);
+    let typed = deliveries.lock().unwrap()[0].text.chars().count();
+    assert_eq!(lines[0]["counts"]["delivered_chars"], typed);
+    assert_eq!(lines[0]["counts"]["final_pass_chars"], 12);
+
+    shuush_starts("7");
+    hyprland.focus("0x99");
+    let lines = deliver_take(&mut daemon, "7", "left for good").await;
+    assert_eq!(deliveries.lock().unwrap().len(), 1, "nothing typed elsewhere");
+    assert_eq!(lines[0]["outcome"], "recovered");
+    assert_eq!(lines[0]["driver"], "recovered");
+    assert_eq!(lines[0]["target"], "other");
+    assert_eq!(lines[0]["counts"]["delivered_chars"], 0);
+}
+
+/// The take's window closed before its text was ready: the text is
+/// copied, and the line says the window was gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_whose_window_closed_says_so() {
+    const NAME: &str =
+        "daemon::tests::history_contracts::a_take_whose_window_closed_says_so";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    no_notifications(root.path());
+    let _hyprland = FakeHyprland::start(root.path(), &["0x99"], "0x99");
+    let (mut daemon, deliveries) = typing_daemon(root.path());
+    daemon.config.output.take_window = true;
+
+    shuush_starts("8");
+    let lines = deliver_take(&mut daemon, "8", "into the void").await;
+    assert_eq!(lines[0]["outcome"], "window_closed");
+    assert_eq!(lines[0]["driver"], "clipboard_fallback");
+    assert_eq!(lines[0]["target"], "closed");
+    let copied = deliveries.lock().unwrap()[0].text.chars().count();
+    assert_eq!(lines[0]["counts"]["delivered_chars"], copied);
+}
+
+/// Shuush's own input method committed the take's text, and its cleanup
+/// answered with nothing because of that: the take is delivered by the
+/// input method, into its window, and nothing is typed a second time.
+/// A take Shuush recovered itself (its disposition) and one that came to
+/// nothing each have their line too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_that_end_before_the_output_chain_still_say_how() {
+    const NAME: &str =
+        "daemon::tests::history_contracts::takes_that_end_before_the_output_chain_still_say_how";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let _hyprland = FakeHyprland::start(root.path(), &["0x5", "0x9", "0x4"], "0x5");
+    let (mut daemon, deliveries) = typing_daemon(root.path());
+    daemon.post_processor = Some(PostProcessor::new(&crate::config::PostProcessConfig {
+        command: "true".into(),
+        timeout_ms: 5000,
+        fallback_on_empty: false,
+        ..Default::default()
+    }));
+
+    shuush_starts("5");
+    let runtime = Config::runtime_dir();
+    std::fs::write(runtime.join("takes/5/ime_committed"), "17").unwrap();
+    let lines = deliver_take(&mut daemon, "5", "committed by shuush").await;
+    assert!(deliveries.lock().unwrap().is_empty(), "typed a second time");
+    assert_eq!(lines[0]["outcome"], "delivered");
+    assert_eq!(lines[0]["driver"], "ime");
+    assert_eq!(lines[0]["target"], "same");
+    assert_eq!(lines[0]["counts"]["delivered_chars"], 17);
+    assert_eq!(lines[0]["counts"]["final_pass_chars"], 19);
+
+    daemon.post_processor = None;
+    shuush_starts("9");
+    std::fs::write(runtime.join("takes/9/disposition"), "recovered").unwrap();
+    let lines = deliver_take(&mut daemon, "9", "kept by shuush").await;
+    assert!(deliveries.lock().unwrap().is_empty());
+    assert_eq!(lines[0]["outcome"], "recovered");
+    assert_eq!(lines[0]["driver"], "recovered");
+
+    shuush_starts("4");
+    let lines = deliver_take(&mut daemon, "4", "").await;
+    assert_eq!(lines[0]["outcome"], "empty");
+    assert_eq!(lines[0]["driver"], serde_json::Value::Null);
 }

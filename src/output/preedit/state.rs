@@ -66,6 +66,36 @@ pub enum CommitOutcome {
     Unavailable,
 }
 
+/// What the field said it gained from the take's last commit, for the
+/// take's counts (a number, never the field's text).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Receipt {
+    /// Nothing committed, or the field did not say: it reports no text, or
+    /// the focus moved to another field first.
+    #[default]
+    Unknown,
+    /// Committed; the field has not reported its text since.
+    Waiting,
+    /// Characters of the commit the field shows right before its cursor
+    /// (all of them when it landed whole; fewer when the field changed or
+    /// dropped some, or reports less text than that).
+    Chars(usize),
+}
+
+/// Reports a field may send after a commit before one that shows it: a
+/// report already on its way when the commit went out shows the text
+/// without it.
+const RECEIPT_REPORTS: u8 = 3;
+
+/// The commit whose receipt is awaited.
+#[derive(Debug)]
+struct Awaited {
+    owner: Owner,
+    text: String,
+    best: usize,
+    reports: u8,
+}
+
 /// Live words a field was showing when it lost us, and its text before them.
 #[derive(Debug, Clone)]
 struct Lost {
@@ -133,6 +163,8 @@ pub struct Ime {
     /// This take already committed text, so later commits (live deltas,
     /// a sub-word piece among them) join as they are.
     take_committed: bool,
+    receipt: Receipt,
+    awaited: Option<Awaited>,
 }
 
 /// Characters after which dictated text starts without a space: opening
@@ -178,12 +210,52 @@ impl Ime {
         self.target = target;
         self.focus_losses = 0;
         self.kept_removed = 0;
+        self.receipt = Receipt::Unknown;
+        self.awaited = None;
     }
 
     /// This take's counts: (times its field lost us, times kept words were
     /// removed).
     pub fn focus_counts(&self) -> (u32, u32) {
         (self.focus_losses, self.kept_removed)
+    }
+
+    /// What the field said it gained from this take's last commit.
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
+    /// At a `done`: the field that took the commit says what it holds now
+    /// (`reported`), or another field has us and the committed one's answer
+    /// will never come.
+    fn note_receipt(&mut self, reported: bool, reactivated: bool) {
+        let Some(mut awaited) = self.awaited.take() else {
+            return;
+        };
+        let elsewhere = reactivated || !self.active() || self.hidden || awaited.owner != self.owner;
+        if elsewhere {
+            self.receipt = if awaited.reports > 0 {
+                Receipt::Chars(awaited.best)
+            } else {
+                Receipt::Unknown
+            };
+            return;
+        }
+        if !reported {
+            self.awaited = Some(awaited);
+            return;
+        }
+        let Some((before, _)) = self.raw_field() else {
+            self.receipt = Receipt::Unknown;
+            return;
+        };
+        awaited.best = awaited.best.max(shown_tail(before, &awaited.text));
+        awaited.reports += 1;
+        if awaited.best == awaited.text.chars().count() || awaited.reports >= RECEIPT_REPORTS {
+            self.receipt = Receipt::Chars(awaited.best);
+        } else {
+            self.awaited = Some(awaited);
+        }
     }
 
     /// The take's words are showing in its field right now (the pill leaves
@@ -330,6 +402,7 @@ impl Ime {
                 let was_active = self.active;
                 let was_here = self.on_target();
                 let reactivated = self.pending_active == Some(true);
+                let reported = self.pending_surrounding.is_some();
                 if self.pending_surrounding.is_some() {
                     // The field said what it holds: nothing left to wait for.
                     self.awaiting_field = false;
@@ -361,6 +434,7 @@ impl Ime {
                 if was_here && !self.on_target() {
                     self.focus_losses = self.focus_losses.saturating_add(1);
                 }
+                self.note_receipt(reported, reactivated);
                 // Chromium reports the field's text only when its
                 // composition changes: show the invisible probe and wait.
                 if reactivated
@@ -606,6 +680,15 @@ impl Ime {
             requests.push(Request::Preedit(String::new()));
             requests.push(Request::Commit(self.serial));
         }
+        if !joined.is_empty() {
+            self.receipt = Receipt::Waiting;
+            self.awaited = Some(Awaited {
+                owner: self.owner.clone(),
+                text: joined,
+                best: 0,
+                reports: 0,
+            });
+        }
         self.probing = false;
         self.awaiting_field = false;
         self.text.clear();
@@ -650,6 +733,20 @@ fn kept_len(before: &str, base: &str, candidates: &[String]) -> Option<usize> {
         .iter()
         .any(|c| !c.is_empty() && rest.chars().map(norm).eq(c.chars().map(norm)))
         .then_some(rest.len())
+}
+
+/// Characters at the end of `text` that `before` also ends with: how much of
+/// a commit the field shows right before its cursor. A no-break space counts
+/// as a space, as in [`kept_len`].
+fn shown_tail(before: &str, text: &str) -> usize {
+    let norm = |c: char| if c == '\u{a0}' { ' ' } else { c };
+    before
+        .chars()
+        .rev()
+        .map(norm)
+        .zip(text.chars().rev().map(norm))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// `text` in pieces of at most [`MAX_STRING_BYTES`], cut at char boundaries.
@@ -791,6 +888,74 @@ mod tests {
             text: before.to_string(),
             cursor: before.len() as u32,
         }
+    }
+
+    /// A field of window 0xa that took a commit reports its text: the
+    /// receipt is how much of the commit (its joining space included) it
+    /// shows before the cursor. One report already on its way without the
+    /// commit is not the answer; the next one is.
+    #[test]
+    fn a_commit_s_receipt_is_what_the_field_shows_of_it() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        ime.on_event(Event::Activate);
+        ime.on_event(surrounding("Notes"));
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Unknown, "nothing committed yet");
+
+        ime.commit("and more words.");
+        assert_eq!(ime.receipt(), Receipt::Waiting);
+        ime.on_event(surrounding("Notes"));
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Waiting, "a stale report");
+        ime.on_event(surrounding("Notes and more words."));
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Chars(" and more words.".len()));
+
+        // A field that changed the end (an autocorrect) shows only the tail
+        // after the change; after three reports that is the answer.
+        ime.begin_take(Some("0xa".into()));
+        ime.commit("teh end");
+        for _ in 0..RECEIPT_REPORTS {
+            ime.on_event(surrounding("Notes and more words. the end"));
+            ime.on_event(Event::Done);
+        }
+        assert_eq!(ime.receipt(), Receipt::Chars(" end".len()));
+    }
+
+    /// Two fields in one window: the text went into the first, and the
+    /// focus moved to the second before the first said what it holds. The
+    /// second field's text is not the first's answer.
+    #[test]
+    fn a_second_field_of_the_window_is_not_the_first_one_s_receipt() {
+        let mut ime = Ime::new();
+        ime.begin_take(Some("0xa".into()));
+        ime.on_event(Event::Activate);
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Done);
+        ime.commit("hello");
+        ime.on_event(Event::Deactivate);
+        ime.on_event(Event::Done);
+        ime.on_event(Event::Activate);
+        ime.on_event(surrounding("hello"));
+        ime.place(Owner::Window("0xa".into()));
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Unknown);
+    }
+
+    /// A field that never reports its text leaves the receipt waiting; the
+    /// daemon's wait for it is bounded, and a password field is never read.
+    #[test]
+    fn a_field_that_reports_nothing_gives_no_receipt() {
+        let mut ime = activated();
+        ime.commit("hello");
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Waiting);
+        ime.on_event(Event::ContentHidden(true));
+        ime.on_event(surrounding("hello"));
+        ime.on_event(Event::Done);
+        assert_eq!(ime.receipt(), Receipt::Unknown);
     }
 
     /// A take showing `live` in a field whose text before the cursor is `base`.

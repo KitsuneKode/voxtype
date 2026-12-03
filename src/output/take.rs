@@ -13,6 +13,11 @@ pub(crate) struct TakeIdentity {
     /// The target window's class, as Shuush's toggle recorded it.
     target_class: Option<String>,
     private_at_start: bool,
+    /// What the drivers' last focus check before the text went in found
+    /// (see [`check_target`]): 0 nothing checked, 1 the take's window, 2
+    /// another. Shared by the take's clones, so the daemon reads what a
+    /// driver saw.
+    checked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl TakeIdentity {
@@ -63,6 +68,7 @@ impl TakeIdentity {
             target,
             target_class,
             private_at_start,
+            checked: Default::default(),
         })
     }
     /// Tell Shuush the daemon takes this take's text to its window itself
@@ -84,6 +90,17 @@ impl TakeIdentity {
     /// The take's window, by its compositor address.
     pub fn target_address(&self) -> Option<&str> {
         self.target.as_ref().map(|(address, _)| address.as_str())
+    }
+    /// Whether the window that had the focus at the last check before a
+    /// driver put the text in was the take's (the chain checks before every
+    /// driver, the input method's commit included): `None` when nothing
+    /// checked, or the take has no known window.
+    pub fn target_checked(&self) -> Option<bool> {
+        match self.checked.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
     pub fn private(&self) -> bool {
         self.private_at_start || self.dir.join("pp_private").exists()
@@ -142,7 +159,9 @@ impl TakeIdentity {
             }
         }
     }
-    async fn target_focused(&self) -> bool {
+    /// Whether the take's window has the focus now (always, for a take
+    /// without a known window).
+    pub(crate) async fn target_focused(&self) -> bool {
         let Some((expected, pid)) = &self.target else {
             return true;
         };
@@ -160,7 +179,17 @@ tokio::task_local! { pub(crate) static DELIVERY_TAKE: Option<TakeIdentity>; }
 
 pub(crate) async fn check_target() -> Result<(), OutputError> {
     if let Some(take) = DELIVERY_TAKE.try_with(Clone::clone).ok().flatten() {
-        if take.disposition().is_some() || !take.target_focused().await {
+        if take.disposition().is_some() {
+            return Err(OutputError::TargetChanged);
+        }
+        let focused = take.target_focused().await;
+        if take.target.is_some() {
+            take.checked.store(
+                if focused { 1 } else { 2 },
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        if !focused {
             return Err(OutputError::TargetChanged);
         }
     }

@@ -440,6 +440,9 @@ impl Inputs {
                         "{waiting} dictations are waiting to be delivered; not starting another"
                     );
                     services.play(SoundEvent::Error);
+                    if let Some(take) = &identity {
+                        record_take_outcome(take, crate::take_counts::Outcome::Error);
+                    }
                     if external {
                         let _request = StartRequest::read();
                         apply_start_options();
@@ -474,6 +477,9 @@ impl Inputs {
                 {
                     tracing::error!("Model override failed: {}", problem);
                     services.play(SoundEvent::Error);
+                    if let Some(take) = &identity {
+                        record_take_outcome(take, crate::take_counts::Outcome::Error);
+                    }
                     let options = Overrides::read();
                     report_outcome(&config, &options, TranscriptOutcome::error(&problem));
                     queue.change(|q| q.recording = false);
@@ -507,6 +513,7 @@ impl Inputs {
                     )
                     .await;
                 }
+                let refused = identity.clone();
                 let result = async {
                     let media = services.media.acquire(&config.audio).await;
                     let mut capture = services.mic.capture(&config.audio)?;
@@ -554,6 +561,9 @@ impl Inputs {
                         }
                     }
                     Err(e) => {
+                        if let Some(take) = &refused {
+                            record_take_outcome(take, crate::take_counts::Outcome::Error);
+                        }
                         let options = Overrides::read();
                         report_outcome(&config, &options, TranscriptOutcome::error(&e.to_string()));
                         services.play(SoundEvent::Error);
@@ -653,6 +663,7 @@ fn report_cancelled(
 ) {
     report_outcome(config, options, TranscriptOutcome::empty());
     if let Some(take) = identity {
+        record_take_outcome(take, crate::take_counts::Outcome::Cancelled);
         let now = osd::session::now_unix_ms();
         osd::session::write_outcome(
             &Config::runtime_dir(),
@@ -668,6 +679,19 @@ fn report_cancelled(
         );
     }
 }
+/// The one `take_outcome` line of a queued take that ends here, before the
+/// daemon ever has it (cancelled, or refused before it recorded).
+fn record_take_outcome(take: &TakeIdentity, outcome: crate::take_counts::Outcome) {
+    let counts = crate::take_counts::TakeCounts {
+        outcome: Some(outcome),
+        private: take.private(),
+        ..Default::default()
+    };
+    if let Err(e) = crate::take_counts::record(&take.dir, &take.id, &counts) {
+        tracing::debug!("Could not write the take's outcome: {e}");
+    }
+}
+
 fn report_outcome(config: &Config, options: &Overrides, outcome: TranscriptOutcome) {
     let out = apply_output_override(&config.output, options.output.clone());
     if out.mode == OutputMode::File {

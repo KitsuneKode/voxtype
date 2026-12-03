@@ -29,6 +29,45 @@ const POLL: Duration = Duration::from_millis(500);
 /// [limit/2, limit] plus some audio after it to judge the pause.
 const LOOKAHEAD_SECS: f32 = 1.0;
 
+/// Where [`IncrementalFinalPass::finish`] spent the stop's time.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct FinishTimes {
+    /// Waiting for the piece the worker was decoding at the stop.
+    pub wait: Duration,
+    /// Decoding what the background pieces had not reached.
+    pub decode: Duration,
+    /// Pieces decoded while recording.
+    pub pieces: usize,
+    /// Samples left for that decode.
+    pub tail_samples: usize,
+}
+
+/// The final pass at the stop: the pieces decoded while recording, and the
+/// decode of the rest of the recording.
+#[derive(Debug)]
+pub struct Finished {
+    /// Text of the pieces decoded while recording, in order.
+    pub parts: Vec<String>,
+    /// Samples, from the start of the recording, those pieces cover.
+    pub committed: usize,
+    /// The decode of `captured[committed..]`.
+    pub rest: Result<String, crate::error::TranscribeError>,
+    pub times: FinishTimes,
+}
+
+impl Finished {
+    /// The whole recording's text: the pieces, then `rest` (the decode of
+    /// the rest, or its retry).
+    pub fn text(parts: Vec<String>, rest: &str) -> String {
+        let mut parts = parts;
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            parts.push(rest.to_string());
+        }
+        parts.join(" ")
+    }
+}
+
 /// What the worker decoded before the stop.
 #[derive(Debug, Default)]
 struct Progress {
@@ -137,13 +176,16 @@ impl IncrementalFinalPass {
 
     /// Finish the final pass for the whole recording `captured`: stop the
     /// worker (letting a piece it is decoding finish, since that is work the
-    /// stop would otherwise redo), then decode what it had not reached.
-    pub async fn finish(
-        self,
-        captured: Arc<Vec<f32>>,
-    ) -> Result<String, crate::error::TranscribeError> {
+    /// stop would otherwise redo), then decode what it had not reached. A
+    /// failed decode of that rest keeps the pieces: only the rest is retried.
+    pub async fn finish(self, captured: Arc<Vec<f32>>) -> Finished {
+        let started = std::time::Instant::now();
         let _ = self.stop.send(true);
         let mut progress = self.worker.await.unwrap_or_default();
+        let mut times = FinishTimes {
+            wait: started.elapsed(),
+            ..FinishTimes::default()
+        };
         if progress.committed > captured.len() {
             // Should not happen (the copy is a prefix of the recording), but
             // never stitch text onto audio that does not line up.
@@ -154,23 +196,28 @@ impl IncrementalFinalPass {
         }
         let pieces = progress.parts.len();
         let tail = captured[progress.committed..].to_vec();
+        times.pieces = pieces;
+        times.tail_samples = tail.len();
         let t = self.transcriber.clone();
-        let tail_text = if tail.is_empty() {
-            String::new()
+        let decoding = std::time::Instant::now();
+        let rest = if tail.is_empty() {
+            Ok(String::new())
         } else {
             tokio::task::spawn_blocking(move || t.transcribe(&tail))
                 .await
-                .map_err(|e| crate::error::TranscribeError::InferenceFailed(e.to_string()))??
+                .map_err(|e| crate::error::TranscribeError::InferenceFailed(e.to_string()))
+                .and_then(|r| r)
         };
-        let mut parts = progress.parts;
-        let tail_text = tail_text.trim();
-        if !tail_text.is_empty() {
-            parts.push(tail_text.to_string());
-        }
+        times.decode = decoding.elapsed();
         if pieces > 0 {
             tracing::debug!("Final pass: {} background piece(s) + tail", pieces);
         }
-        Ok(parts.join(" "))
+        Finished {
+            parts: progress.parts,
+            committed: progress.committed,
+            rest,
+            times,
+        }
     }
 
     /// Drop the session's work (cancel). A piece mid-decode finishes in the

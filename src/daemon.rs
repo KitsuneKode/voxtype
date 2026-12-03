@@ -1612,8 +1612,16 @@ type TranscriptionResult = std::result::Result<String, crate::error::TranscribeE
 
 /// A running final pass: its text (none when it failed) and the audio it decoded.
 /// The final pass's text (see [`final_pass_text`]) and the audio it decoded.
-type FinalPassTask =
-    tokio::task::JoinHandle<(std::result::Result<Option<String>, String>, Arc<Vec<f32>>)>;
+/// How long a take's outcome line waits for the field its text was committed
+/// into to report what it gained (a field answers within a frame or two).
+const RECEIPT_WAIT: Duration = Duration::from_millis(300);
+
+/// The stop's final pass: its text, the take's audio, and where its time went.
+type FinalPassTask = tokio::task::JoinHandle<(
+    std::result::Result<Option<String>, String>,
+    Arc<Vec<f32>>,
+    crate::take_counts::Stages,
+)>;
 
 /// Background construction of a transcriber.
 type TranscriberLoadTask = tokio::task::JoinHandle<
@@ -2473,26 +2481,87 @@ impl Daemon {
         f(&mut self.take_counts.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    /// Write the take's counts to its timing record, with the speech the
-    /// VAD finds in its audio (on the CPU, off the delivery's path). Counts
-    /// only: no text, no audio, leaves the daemon.
-    fn write_take_counts(&self, delivered_chars: usize) {
+    /// The take's field's focus counts, while it is bound for the take.
+    fn note_focus_counts(&self) {
+        if !(self.preedit_take || self.field_take) {
+            return;
+        }
+        if let Some(preedit) = &self.preedit {
+            let (losses, removed) = preedit.focus_counts();
+            self.note_take_counts(|c| {
+                c.focus_changes = Some(losses);
+                c.kept_words_removed = Some(removed);
+            });
+        }
+    }
+
+    /// How the take's text was delivered: by `driver`, into the window the
+    /// last focus check found (or `closed`), after a visit or not.
+    fn note_delivery(
+        &self,
+        driver: crate::take_counts::Driver,
+        fell_back: bool,
+        closed: bool,
+        visited: bool,
+    ) {
+        use crate::take_counts::{Delivery, Target};
+        let target = if closed {
+            Target::Closed
+        } else {
+            match self.take.as_ref().and_then(TakeIdentity::target_checked) {
+                Some(true) => Target::Same,
+                Some(false) => Target::Other,
+                None => Target::Unknown,
+            }
+        };
+        self.note_take_counts(|c| {
+            c.delivery = Some(Delivery {
+                driver,
+                fell_back,
+                target,
+                visited,
+            })
+        });
+    }
+
+    /// The take is over: its one `take_outcome` line goes to its timing
+    /// record, with the speech the VAD finds in its audio (on the CPU, off
+    /// the delivery's path). Counts only: no text and no audio leave the
+    /// daemon, and a private take's line says only that it was private. The
+    /// first call for a take writes it; later ones (a second word on how it
+    /// ended) change nothing, as in `outcome.json`.
+    fn finish_take_outcome(&self, outcome: crate::take_counts::Outcome, chars: usize) {
+        use crate::take_counts::{Driver, Outcome, TakeCounts};
         let Some(take) = &self.take else {
             return;
         };
-        let mut counts =
-            std::mem::take(&mut *self.take_counts.lock().unwrap_or_else(|e| e.into_inner()));
-        counts.delivered_chars = Some(delivered_chars);
-        if self.preedit_take {
-            if let Some(preedit) = &self.preedit {
-                let (losses, removed) = preedit.focus_counts();
-                counts.focus_changes = Some(losses);
-                counts.kept_words_removed = Some(removed);
+        self.note_focus_counts();
+        let mut counts = {
+            let mut held = self.take_counts.lock().unwrap_or_else(|e| e.into_inner());
+            if held.written {
+                return;
             }
+            let counts = std::mem::take(&mut *held);
+            held.written = true;
+            counts
+        };
+        counts.note_outcome(outcome);
+        if counts.private || self.take_is_private() || counts.outcome == Some(Outcome::Private) {
+            counts = TakeCounts {
+                private: true,
+                ..TakeCounts::default()
+            };
+        } else {
+            counts.delivered_chars = Some(chars);
         }
-        let vad = self.vad.clone();
+        let receipt = counts
+            .delivery
+            .is_some_and(|d| d.driver == Driver::Ime)
+            .then(|| self.preedit.clone())
+            .flatten();
+        let vad = self.vad.clone().filter(|_| !counts.private);
         let (dir, id) = (take.dir.clone(), take.id.clone());
-        tokio::task::spawn_blocking(move || {
+        let write = move |mut counts: TakeCounts| {
             if let (Some(vad), Some((audio, from))) = (vad, counts.audio.take()) {
                 counts.speech_secs = vad
                     .detect(&audio[from.min(audio.len())..])
@@ -2500,9 +2569,20 @@ impl Daemon {
                     .map(|r| r.speech_duration_secs);
             }
             if let Err(e) = crate::take_counts::record(&dir, &id, &counts) {
-                tracing::debug!("Could not write the take's counts: {e}");
+                tracing::debug!("Could not write the take's outcome: {e}");
             }
-        });
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Some(preedit) = receipt {
+                        counts.acknowledged_chars = preedit.receipt(RECEIPT_WAIT).await;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || write(counts)).await;
+                });
+            }
+            Err(_) => write(counts),
+        }
     }
 
     fn history_forget(&self) {
@@ -2791,6 +2871,7 @@ impl Daemon {
             };
             self.history_note(|p| p.outcome(decided, None));
         }
+        self.finish_take_outcome(crate::take_counts::Outcome::from_osd(outcome), chars);
         if (self.state_file_path.is_none() && self.take.is_none())
             || self
                 .osd_outcome_sent
@@ -3488,32 +3569,54 @@ impl Daemon {
         let cpu = self.final_pass_cpu_fallback();
         self.final_pass_task = Some(tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let first = match incremental {
-                Some(pass) => pass.finish(captured.clone()).await,
+            let ms = |d: Duration| d.as_millis() as u64;
+            let mut stages = crate::take_counts::Stages::default();
+            // What the pieces decoded while recording already hold: a failed
+            // decode retries only the rest, never the whole take again.
+            let (parts, rest, first) = match incremental {
+                Some(pass) => {
+                    let done = pass.finish(captured.clone()).await;
+                    let times = done.times;
+                    stages.final_pass_wait_ms = Some(ms(times.wait));
+                    stages.final_pass_decode_ms = Some(ms(times.decode));
+                    stages.final_pass_pieces = Some(times.pieces as u32);
+                    stages.final_pass_tail_secs =
+                        Some(times.tail_samples as f32 / sample_rate as f32);
+                    let rest = if done.committed == 0 {
+                        captured.clone()
+                    } else {
+                        Arc::new(captured[done.committed..].to_vec())
+                    };
+                    (Some(done.parts), rest, done.rest)
+                }
                 None => {
                     let audio = captured.clone();
                     let worker = transcriber.clone();
-                    tokio::task::spawn_blocking(move || worker.transcribe(&audio))
+                    let first = tokio::task::spawn_blocking(move || worker.transcribe(&audio))
                         .await
                         .unwrap_or_else(|e| {
                             Err(crate::error::TranscribeError::InferenceFailed(
                                 e.to_string(),
                             ))
-                        })
+                        });
+                    stages.final_pass_decode_ms = Some(ms(started.elapsed()));
+                    stages.final_pass_tail_secs = Some(secs);
+                    (None, captured.clone(), first)
                 }
             };
-            let result = retry_failed_final_pass(
-                first,
-                transcriber_retry,
-                captured.clone(),
-                sample_rate,
-                started,
-                cpu,
-            )
-            .await;
+            let retrying = first.is_err().then(std::time::Instant::now);
+            let result =
+                retry_failed_final_pass(first, transcriber_retry, rest, sample_rate, started, cpu)
+                    .await
+                    .map(|text| match parts {
+                        Some(parts) => crate::transcribe::incremental::Finished::text(parts, &text),
+                        None => text,
+                    });
+            stages.final_pass_retry_ms = retrying.map(|at| ms(at.elapsed()));
             (
                 final_pass_text(result, secs, started, " after stop"),
                 captured,
+                stages,
             )
         }));
     }
@@ -3851,6 +3954,8 @@ impl Daemon {
             return;
         }
         self.disarm_dead_input_guard();
+        let stopped_at = Instant::now();
+        self.note_take_counts(|c| c.stopped_at = Some(stopped_at));
         let feed = if drain {
             self.streaming_feed.take()
         } else {
@@ -3872,6 +3977,8 @@ impl Daemon {
             },
             None => Vec::new(),
         };
+        let capture_ms = stopped_at.elapsed().as_millis() as u64;
+        self.note_take_counts(|c| c.stages.capture_stop_ms = Some(capture_ms));
         // Kept for `end_streaming`, which recovers the dictation from it if
         // the backend fails before typing anything.
         if self.streaming_recovery_enabled() {
@@ -3912,8 +4019,9 @@ impl Daemon {
                         secs
                     );
                     let captured = Arc::new(captured);
-                    self.final_pass_task =
-                        Some(tokio::spawn(async move { (Ok(Some(text)), captured) }));
+                    self.final_pass_task = Some(tokio::spawn(async move {
+                        (Ok(Some(text)), captured, Default::default())
+                    }));
                     self.update_state("transcribing");
                     return;
                 }
@@ -4060,11 +4168,21 @@ impl Daemon {
                     e.to_string(),
                 ))
             });
+        let decode_ms = started.elapsed().as_millis() as u64;
+        let retrying = first.is_err().then(std::time::Instant::now);
         let sample_rate = self.config.audio.sample_rate;
         let cpu = self.final_pass_cpu_fallback();
         let result =
             retry_failed_final_pass(first, transcriber_retry, audio, sample_rate, started, cpu)
                 .await;
+        let retry_ms = retrying.map(|at| at.elapsed().as_millis() as u64);
+        let done_at = Instant::now();
+        self.note_take_counts(|c| {
+            c.final_pass_done_at = Some(done_at);
+            c.stages.final_pass_decode_ms = Some(decode_ms);
+            c.stages.final_pass_retry_ms = retry_ms;
+            c.stages.final_pass_tail_secs = Some(secs);
+        });
         final_pass_text(result, secs, started, "").ok().flatten()
     }
 
@@ -4097,6 +4215,7 @@ impl Daemon {
     /// for edit learning (see `output::preedit::LINGER`).
     fn end_preedit(&mut self) {
         mark_live_in_field(false);
+        self.note_focus_counts();
         if std::mem::take(&mut self.preedit_take) | std::mem::take(&mut self.field_take) {
             if let Some(preedit) = &self.preedit {
                 preedit.end();
@@ -4107,6 +4226,7 @@ impl Daemon {
     /// A cancelled take: clear the preedit and release the input method now.
     fn release_preedit(&mut self) {
         mark_live_in_field(false);
+        self.note_focus_counts();
         if std::mem::take(&mut self.preedit_take) | std::mem::take(&mut self.field_take) {
             if let Some(preedit) = &self.preedit {
                 preedit.release();
@@ -4374,9 +4494,18 @@ impl Daemon {
             // recording does, so a stray tap still never becomes text.
             let mut text = streamed;
             if let Some(task) = self.final_pass_task.take() {
-                let (final_text, audio) = task
+                let (final_text, audio, stages) = task
                     .await
-                    .unwrap_or_else(|_| (Ok(None), Arc::new(Vec::new())));
+                    .unwrap_or_else(|_| (Ok(None), Arc::new(Vec::new()), Default::default()));
+                let done_at = Instant::now();
+                self.note_take_counts(|c| {
+                    c.final_pass_done_at = Some(done_at);
+                    c.stages = crate::take_counts::Stages {
+                        stop_to_transcript_ms: c.stages.stop_to_transcript_ms,
+                        capture_stop_ms: c.stages.capture_stop_ms,
+                        ..stages
+                    };
+                });
                 let _ = self.save_last_take(audio.clone()).await;
                 let final_text = match final_text {
                     // Nothing streamed and nothing decoded it, on the GPU
@@ -7302,6 +7431,31 @@ impl Daemon {
         self.take.as_ref().and_then(TakeIdentity::ime_committed)
     }
 
+    /// Shuush's input method put the take's text in. It commits only to the
+    /// field that has the keyboard, so the take's window having the focus
+    /// as its post-process returns says where the text went.
+    async fn note_ime_commit(&self) {
+        use crate::take_counts::{Delivery, Driver, Target};
+        let target = match &self.take {
+            Some(take) if take.target_address().is_some() => {
+                if take.target_focused().await {
+                    Target::Same
+                } else {
+                    Target::Other
+                }
+            }
+            _ => Target::Unknown,
+        };
+        self.note_take_counts(|c| {
+            c.delivery = Some(Delivery {
+                driver: Driver::Ime,
+                fell_back: false,
+                target,
+                visited: false,
+            })
+        });
+    }
+
     /// Write what the loaded Parakeet model runs on for `voxtype status
     /// --extended` (see [`crate::status_json::ENGINE_BACKEND_FILE`]): the
     /// execution provider chosen at load, which the installed binary's
@@ -7734,7 +7888,13 @@ impl Daemon {
         // Stop recording before waiting on model loading or doing any
         // transcription work, then restore media immediately.
         if let Some(mut capture) = audio_capture.take() {
+            let stopped_at = Instant::now();
             let stop_result = capture.stop().await;
+            let capture_ms = stopped_at.elapsed().as_millis() as u64;
+            self.note_take_counts(|c| {
+                c.stopped_at = Some(stopped_at);
+                c.stages.capture_stop_ms = Some(capture_ms);
+            });
             self.freeze_options();
             self.restore_recording_media();
 
@@ -7939,7 +8099,10 @@ impl Daemon {
                         self.recording_engine
                     );
                     let chars = text.chars().count();
-                    self.note_take_counts(|c| c.final_pass_chars = Some(chars));
+                    self.note_take_counts(|c| {
+                        c.final_pass_chars = Some(chars);
+                        c.note_transcript_ready();
+                    });
                     tracing::debug!("Transcribed: {:?}", crate::logging::content(&text));
                     self.record_model_upgrade_success();
 
@@ -8390,6 +8553,7 @@ impl Daemon {
                         post_process_marked_private(post_process_started) || self.take_is_private();
                     if private {
                         self.forget_private_take();
+                        self.note_take_counts(|c| c.private = true);
                     }
                     // Track last dictation for context in subsequent post-processing
                     self.last_dictation = (!private).then(|| (final_text.clone(), Instant::now()));
@@ -8424,6 +8588,7 @@ impl Daemon {
                     }
                     if let Some(chars) = self.ime_committed_take(&final_text) {
                         tracing::info!("Post-processing committed {} chars itself", chars);
+                        self.note_ime_commit().await;
                         self.end_preedit();
                         write_output_done(chars);
                         self.publish_osd_outcome(osd::session::OutcomeKind::Delivered, chars);
@@ -8466,6 +8631,15 @@ impl Daemon {
                                     p.outcome(Outcome::OutputFailed, Some(err));
                                 }
                             });
+                        }
+                        {
+                            use crate::take_counts::Driver;
+                            let (driver, fell_back) = match &delivery {
+                                FileDelivery::Written => (Driver::File, false),
+                                FileDelivery::FellBack(_) => (Driver::ClipboardFallback, true),
+                                FileDelivery::Lost(_) => (Driver::Failed, false),
+                            };
+                            self.note_delivery(driver, fell_back, false, false);
                         }
                         match delivery {
                             FileDelivery::Written => {
@@ -8638,9 +8812,16 @@ impl Daemon {
                     if let Some((address, back)) = &came_from {
                         output::visit::leave(address, back).await;
                     }
-                    self.write_take_counts(
-                        delivery.as_ref().map_or(0, |_| final_text.chars().count()),
-                    );
+                    {
+                        use crate::take_counts::Driver;
+                        let (driver, fell_back) = match &delivery {
+                            // The chain was the clipboard alone.
+                            Ok(_) if window_closed => (Driver::ClipboardFallback, true),
+                            Ok(d) => (Driver::from_name(&d.driver, d.fell_back), d.fell_back),
+                            Err(_) => (Driver::Failed, false),
+                        };
+                        self.note_delivery(driver, fell_back, window_closed, came_from.is_some());
+                    }
                     {
                         use crate::history::{Outcome, OutputInfo};
                         let mode = format!("{:?}", output_config.mode).to_lowercase();
@@ -9472,6 +9653,9 @@ impl Daemon {
             if state.is_idle() {
                 self.drop_cpu_fallback();
                 self.frozen = None;
+                // A take that ended without saying how still gets its one
+                // line, as "unknown": the path it took is a bug to find.
+                self.finish_take_outcome(crate::take_counts::Outcome::Unknown, 0);
                 self.take = None;
                 self.reset_take_counts();
                 self.streaming_preview = None;
@@ -9840,6 +10024,7 @@ impl Daemon {
                         let model_override = model_override.or_else(read_model_override);
                         if let Some(name) = profile_override { write_profile_override(&name); }
                         if !self.accept_model_override(model_override.as_deref()).await {
+                            self.finish_take_outcome(crate::take_counts::Outcome::Error, 0);
                             continue;
                         }
                         tracing::info!("Recording started, model_override = {:?}", model_override);
@@ -10769,6 +10954,83 @@ while True:
         TakeIdentity::capture(runtime).unwrap()
     }
 
+    /// A model whose pieces decode, and whose first whole-rest decode fails
+    /// as a full GPU arena does. Records every length it hears.
+    struct TailFailsOnce {
+        pieces: std::sync::Mutex<Vec<usize>>,
+        rests: std::sync::Mutex<Vec<usize>>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+    impl Transcriber for TailFailsOnce {
+        fn transcribe(&self, audio: &[f32]) -> TranscriptionResult {
+            self.rests.lock().unwrap().push(audio.len());
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::error::TranscribeError::InferenceFailed(
+                    "BFCArena: Failed to allocate memory for requested buffer".into(),
+                ));
+            }
+            Ok("synthetic rest".into())
+        }
+        fn transcribe_piece(&self, audio: &[f32]) -> TranscriptionResult {
+            self.pieces.lock().unwrap().push(audio.len());
+            Ok("synthetic piece".into())
+        }
+    }
+
+    /// The decode of what the background pieces had not reached fails at
+    /// the stop (2026-12-02: a 222.6 s take, 4015 ms after the stop): only
+    /// that rest is decoded again, the pieces keep their text, and the line
+    /// says where the time went.
+    #[tokio::test]
+    async fn a_final_pass_whose_rest_fails_retries_only_the_rest() {
+        let model = Arc::new(TailFailsOnce {
+            pieces: Default::default(),
+            rests: Default::default(),
+            failed: Default::default(),
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (pass, mut forwarded) = crate::transcribe::incremental::IncrementalFinalPass::start(
+            rx,
+            model.clone(),
+            16_000,
+            2.0,
+        );
+        tokio::spawn(async move { while forwarded.recv().await.is_some() {} });
+        let audio = vec![0.1f32; 16_000 * 4];
+        tx.send(audio.clone()).await.unwrap();
+        for _ in 0..300 {
+            if !model.pieces.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !model.pieces.lock().unwrap().is_empty(),
+            "a piece while recording"
+        );
+        drop(tx);
+
+        let mut daemon = Daemon::new(Config::default(), None);
+        daemon.spawn_final_pass(audio.clone(), model.clone(), Some(pass));
+        let (text, _, stages) = daemon.final_pass_task.take().unwrap().await.unwrap();
+        let pieces = model.pieces.lock().unwrap().clone();
+        let rest = audio.len() - pieces.iter().sum::<usize>();
+        assert!(rest > 0 && rest < audio.len());
+        assert_eq!(
+            *model.rests.lock().unwrap(),
+            [rest, rest],
+            "the rest failed once and was decoded again; the whole take never was"
+        );
+        let mut expected = vec!["synthetic piece"; pieces.len()];
+        expected.push("synthetic rest");
+        assert_eq!(text, Ok(Some(expected.join(" "))));
+        assert_eq!(stages.final_pass_pieces, Some(pieces.len() as u32));
+        assert!(stages.final_pass_retry_ms.is_some());
+        assert!(stages.final_pass_decode_ms.is_some());
+        let tail = stages.final_pass_tail_secs.unwrap();
+        assert!((tail - rest as f32 / 16_000.0).abs() < 1e-3);
+    }
+
     /// A finished take's replay file follows the same rule as a failed one's:
     /// over a field not known to be safe it is never written.
     #[tokio::test]
@@ -10807,7 +11069,28 @@ while True:
         assert_eq!(counts.audio_secs, Some(1.0));
     }
 
-    /// The take's counts reach its timing record: numbers only.
+    /// The `take_outcome` lines in a take's timing record, once at least
+    /// `n` are there (the line is written off the delivery's path).
+    pub(super) async fn take_outcomes(dir: &Path, n: usize) -> Vec<serde_json::Value> {
+        let record = dir.join("timing.jsonl");
+        let read = || -> Vec<serde_json::Value> {
+            fs::read_to_string(&record)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["event"] == "take_outcome")
+                .collect()
+        };
+        for _ in 0..300 {
+            if read().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        read()
+    }
+
+    /// The take's counts reach its timing record: numbers only, once.
     #[tokio::test]
     async fn a_delivered_takes_counts_reach_its_timing_record() {
         let rt = TempDir::new().unwrap();
@@ -10818,18 +11101,18 @@ while True:
             c.live_chars = Some(190);
             c.final_pass_chars = Some(407);
         });
-        daemon.write_take_counts(407);
-        let record = rt.join("takes/91/timing.jsonl");
-        let mut raw = String::new();
-        for _ in 0..200 {
-            raw = fs::read_to_string(&record).unwrap_or_default();
-            if !raw.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let v: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
-        assert_eq!(v["event"], "take_counts");
+        daemon.note_delivery(crate::take_counts::Driver::Paste, false, false, false);
+        daemon.publish_osd_outcome(osd::session::OutcomeKind::Ok, 407);
+        // A second word on how it ended changes nothing.
+        daemon.publish_osd_outcome(osd::session::OutcomeKind::OutputFailed, 0);
+        let dir = rt.join("takes/91");
+        let lines = take_outcomes(&dir, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(take_outcomes(&dir, 1).await.len(), 1, "exactly one line");
+        let v = &lines[0];
+        assert_eq!(v["outcome"], "delivered");
+        assert_eq!(v["driver"], "paste");
+        assert_eq!(v["target"], "unknown", "no driver checked the focus");
         assert_eq!(v["counts"]["live_chars"], 190);
         assert_eq!(v["counts"]["final_pass_chars"], 407);
         assert_eq!(v["counts"]["delivered_chars"], 407);
@@ -12107,6 +12390,17 @@ while True:
             std::fs::read_dir(&undelivered).map_or(true, |mut d| d.next().is_none()),
             "a private take was kept as undelivered text"
         );
+        // Its one outcome line says it was private, and nothing else.
+        let lines = take_outcomes(&take_dir, 1).await;
+        assert_eq!(lines.len(), 1);
+        let keys: Vec<&str> = lines[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(lines[0]["outcome"], "private");
+        assert_eq!(keys.len(), 4, "take_id, event, mono_ms, outcome: {keys:?}");
     }
 
     #[tokio::test]
