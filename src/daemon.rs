@@ -8640,6 +8640,22 @@ impl Daemon {
                         .as_ref()
                         .and_then(|take| processor.map(|p| p.for_take(&take.id)));
                     let processor = scoped_processor.as_ref().or(processor);
+                    // `[output.post_process] streaming = true` types the
+                    // cleanup as it streams, but never for a Shuush take:
+                    // its text goes in only after the take's field and
+                    // privacy checks (Shuush's emit), and Shuush turns the
+                    // stream off for a take as well (#14). Said once, so the
+                    // setting is not mistaken for working.
+                    static STREAMING_IGNORED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if self.take.is_some()
+                        && processor.is_some_and(PostProcessor::streaming)
+                        && !STREAMING_IGNORED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::info!(
+                            "[output.post_process] streaming = true does not apply to takes with a take id (Shuush): their cleanup is delivered whole after the field checks"
+                        );
+                    }
                     let post_process_started = std::time::SystemTime::now();
                     let final_text = match processor {
                         None => processed_text,
