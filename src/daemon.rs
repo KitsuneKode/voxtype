@@ -1612,6 +1612,31 @@ type TranscriptionResult = std::result::Result<String, crate::error::TranscribeE
 
 /// A running final pass: its text (none when it failed) and the audio it decoded.
 /// The final pass's text (see [`final_pass_text`]) and the audio it decoded.
+/// A dictation's text kept as context for the next one's cleanup.
+struct LastDictation {
+    text: String,
+    at: Instant,
+    scope: Option<output::take::ContextScope>,
+}
+
+/// How long a dictation's text stays context for the next one.
+const CONTEXT_SECS: u64 = 60;
+
+/// The last dictation's text as context for a take in `scope`: only within
+/// [`CONTEXT_SECS`], into the same window (address and class), with the
+/// same field privacy, and never a private field's. A take without a known
+/// window gets none, nor gives any: switching apps must not carry one
+/// app's words into another's cleanup.
+fn recent_context(
+    last: Option<&LastDictation>,
+    scope: Option<&output::take::ContextScope>,
+) -> Option<String> {
+    let last = last?;
+    let scope = scope.filter(|s| !s.private())?;
+    (last.at.elapsed() < Duration::from_secs(CONTEXT_SECS) && last.scope.as_ref() == Some(scope))
+        .then(|| last.text.clone())
+}
+
 /// How long a take's outcome line waits for the field its text was committed
 /// into to report what it gained (a field answers within a frame or two).
 const RECEIPT_WAIT: Duration = Duration::from_millis(300);
@@ -1753,8 +1778,9 @@ pub struct Daemon {
     /// file for every stage of the dictation. See `recording_profile`.
     recording_profile: Option<String>,
     post_processor: Option<PostProcessor>,
-    /// Last post-processed text and when it was produced, for context in subsequent dictations
-    last_dictation: Option<(String, Instant)>,
+    /// Last post-processed text, when it was produced and where it went, for
+    /// context in the next dictation (see [`recent_context`]).
+    last_dictation: Option<LastDictation>,
     /// Audio level broadcaster for the OSD (None when disabled or bind failed)
     level_hub: Option<audio::levels::LevelHub>,
     /// Meeting transcript/status broadcaster for the meeting HUD (None if bind failed)
@@ -8165,14 +8191,9 @@ impl Daemon {
                         return;
                     }
 
-                    // Get context from last dictation if within 60 seconds
-                    let recent_context = self.last_dictation.as_ref().and_then(|(text, when)| {
-                        if when.elapsed() < Duration::from_secs(60) {
-                            Some(text.clone())
-                        } else {
-                            None
-                        }
-                    });
+                    let context_scope = self.take.as_ref().and_then(TakeIdentity::context_scope);
+                    let recent_context =
+                        recent_context(self.last_dictation.as_ref(), context_scope.as_ref());
                     // Apply post-processing command (profile overrides default).
                     // `--post-process` / `--no-post-process` on the record
                     // command decides for this recording; otherwise the
@@ -8422,8 +8443,14 @@ impl Daemon {
                                             write_output_done(text.chars().count());
                                         }
                                     }
-                                    self.last_dictation =
-                                        (!private).then(|| (text.clone(), Instant::now()));
+                                    self.last_dictation = (!private).then(|| LastDictation {
+                                        text: text.clone(),
+                                        at: Instant::now(),
+                                        scope: self
+                                            .take
+                                            .as_ref()
+                                            .and_then(TakeIdentity::context_scope),
+                                    });
                                     self.play_feedback(SoundEvent::TranscriptionComplete);
                                     if self.config.output.notification.on_transcription && !private
                                     {
@@ -8556,7 +8583,11 @@ impl Daemon {
                         self.note_take_counts(|c| c.private = true);
                     }
                     // Track last dictation for context in subsequent post-processing
-                    self.last_dictation = (!private).then(|| (final_text.clone(), Instant::now()));
+                    self.last_dictation = (!private).then(|| LastDictation {
+                        text: final_text.clone(),
+                        at: Instant::now(),
+                        scope: self.take.as_ref().and_then(TakeIdentity::context_scope),
+                    });
 
                     if smart_submit {
                         tracing::debug!(
@@ -10952,6 +10983,96 @@ while True:
             fs::write(dir.join("privacy"), v).unwrap();
         }
         TakeIdentity::capture(runtime).unwrap()
+    }
+
+    /// A take in `runtime` started in window `address` of `class`, its
+    /// field's verdict `privacy` ("private": Shuush marked it private).
+    fn take_in(
+        runtime: &Path,
+        id: &str,
+        address: &str,
+        class: &str,
+        privacy: &str,
+    ) -> TakeIdentity {
+        let dir = runtime.join("takes").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(runtime.join("take_id"), id).unwrap();
+        fs::write(
+            dir.join("target_window"),
+            format!(r#"{{"address":"{address}","pid":1,"class":"{class}"}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("privacy"), privacy).unwrap();
+        if privacy == "private" {
+            fs::write(dir.join("pp_private"), "").unwrap();
+        }
+        TakeIdentity::capture(runtime).unwrap()
+    }
+
+    /// The last dictation is context for the next one's cleanup only in the
+    /// same window (address and class), with the same field privacy, within
+    /// a minute: switching apps carries nothing over.
+    #[test]
+    fn the_last_dictation_is_context_only_in_its_own_window_and_privacy() {
+        let rt = TempDir::new().unwrap();
+        let rt = rt.path();
+        let scope = |id: &str, address: &str, class: &str, privacy: &str| {
+            take_in(rt, id, address, class, privacy).context_scope()
+        };
+        let first = scope("1", "0xa", "code", "known:atspi");
+        let last = LastDictation {
+            text: "synthetic first take".into(),
+            at: Instant::now(),
+            scope: first.clone(),
+        };
+        let context =
+            |s: Option<output::take::ContextScope>| recent_context(Some(&last), s.as_ref());
+        assert_eq!(
+            context(scope("2", "0xa", "code", "known:atspi")).as_deref(),
+            Some("synthetic first take"),
+            "the same window"
+        );
+        for (id, address, class, privacy, why) in [
+            (
+                "3",
+                "0xb",
+                "code",
+                "known:atspi",
+                "another window of the same app",
+            ),
+            (
+                "4",
+                "0xa",
+                "firefox",
+                "known:atspi",
+                "the address now another app's",
+            ),
+            (
+                "5",
+                "0xa",
+                "code",
+                "unknown:no answer",
+                "another privacy verdict",
+            ),
+            ("6", "0xa", "code", "private", "a private field"),
+        ] {
+            assert_eq!(context(scope(id, address, class, privacy)), None, "{why}");
+        }
+        assert_eq!(context(None), None, "a take without a known window");
+        let windowless = LastDictation {
+            text: "synthetic".into(),
+            at: Instant::now(),
+            scope: None,
+        };
+        assert_eq!(recent_context(Some(&windowless), first.as_ref()), None);
+        if let Some(at) = Instant::now().checked_sub(Duration::from_secs(CONTEXT_SECS + 1)) {
+            let old = LastDictation {
+                text: "synthetic".into(),
+                at,
+                scope: first.clone(),
+            };
+            assert_eq!(recent_context(Some(&old), first.as_ref()), None, "too old");
+        }
     }
 
     /// A model whose pieces decode, and whose first whole-rest decode fails

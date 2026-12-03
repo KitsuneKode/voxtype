@@ -5,6 +5,29 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Where a take's text may serve as context for the next take's cleanup:
+/// the window it targets (address and class) and what Shuush knew of its
+/// field's privacy. Equal scopes only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContextScope {
+    address: String,
+    class: Option<String>,
+    privacy: FieldPrivacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldPrivacy {
+    Known,
+    Unknown,
+    Private,
+}
+
+impl ContextScope {
+    pub fn private(&self) -> bool {
+        self.privacy == FieldPrivacy::Private
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TakeIdentity {
     pub id: String,
@@ -90,6 +113,23 @@ impl TakeIdentity {
     /// The take's window, by its compositor address.
     pub fn target_address(&self) -> Option<&str> {
         self.target.as_ref().map(|(address, _)| address.as_str())
+    }
+    /// The window and field privacy the take's text may be context within;
+    /// `None` without a known window.
+    pub fn context_scope(&self) -> Option<ContextScope> {
+        let (address, _) = self.target.as_ref()?;
+        let privacy = if self.private() {
+            FieldPrivacy::Private
+        } else if self.field_known() {
+            FieldPrivacy::Known
+        } else {
+            FieldPrivacy::Unknown
+        };
+        Some(ContextScope {
+            address: address.clone(),
+            class: self.target_class.clone(),
+            privacy,
+        })
     }
     /// Whether the window that had the focus at the last check before a
     /// driver put the text in was the take's (the chain checks before every
