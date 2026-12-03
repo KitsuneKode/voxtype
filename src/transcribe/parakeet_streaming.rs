@@ -276,6 +276,17 @@ impl Transcriber for ParakeetStreamingTranscriber {
 }
 
 impl ParakeetStreamingTranscriber {
+    /// A fresh instance of this model with other preview settings, on the
+    /// same execution provider (`examples/preview_latency.rs` compares them
+    /// without loading the model again).
+    pub fn instance(
+        &self,
+        streaming: UnifiedStreamingConfig,
+    ) -> Result<ParakeetUnified, TranscribeError> {
+        ParakeetUnified::from_shared_with_streaming_config(&self.handle, streaming)
+            .map_err(|e| TranscribeError::InitFailed(e.to_string()))
+    }
+
     /// Offline decode, piece by piece for long recordings. Only the piece
     /// that ends the recording can be padded: the others end at a pause cut
     /// (see `segment::plan_segments`), where padding costs punctuation.
