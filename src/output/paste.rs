@@ -434,57 +434,25 @@ impl PasteOutput {
 
     /// Check if wtype is available
     async fn is_wtype_available(&self) -> bool {
-        // Check if wtype exists
-        let wtype_installed = Command::new("which")
-            .arg("wtype")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !wtype_installed {
-            return false;
-        }
-
-        // Check if we're on Wayland
-        std::env::var("WAYLAND_DISPLAY").is_ok()
+        super::on_path("wtype") && std::env::var("WAYLAND_DISPLAY").is_ok()
     }
 
     /// Check if eitype is available
     async fn is_eitype_available(&self) -> bool {
-        Command::new("which")
-            .arg("eitype")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
+        super::on_path("eitype")
     }
 
     /// Check if ydotool is available (installed and daemon running)
     async fn is_ydotool_available(&self) -> bool {
-        // Check if ydotool exists
-        let ydotool_installed = Command::new("which")
-            .arg("ydotool")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !ydotool_installed {
+        // ydotool on PATH and a ydotoold socket: without one the probe
+        // below can only fail.
+        let Some(socket) = find_ydotool_socket().filter(|_| super::on_path("ydotool")) else {
             return false;
-        }
+        };
 
         // Check if ydotoold is running by trying a no-op
         let mut cmd = Command::new("ydotool");
-        if let Some(socket) = find_ydotool_socket() {
-            cmd.env("YDOTOOL_SOCKET", socket);
-        }
+        cmd.env("YDOTOOL_SOCKET", socket);
         cmd.args(["type", ""])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -825,33 +793,8 @@ impl TextOutput for PasteOutput {
         // Wayland needs wl-copy; X11 needs xclip or xsel.
         let session = detect();
         let clipboard_available = match session {
-            DisplaySession::Wayland => Command::new("which")
-                .arg("wl-copy")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false),
-            DisplaySession::X11 => {
-                let xclip_ok = Command::new("which")
-                    .arg("xclip")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                let xsel_ok = Command::new("which")
-                    .arg("xsel")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                xclip_ok || xsel_ok
-            }
+            DisplaySession::Wayland => super::on_path("wl-copy"),
+            DisplaySession::X11 => super::on_path("xclip") || super::on_path("xsel"),
         };
 
         if !clipboard_available {
@@ -862,29 +805,26 @@ impl TextOutput for PasteOutput {
             return false;
         }
 
-        // Check if wtype, eitype, or ydotool is available for keystroke simulation
-        let wtype_available = self.is_wtype_available().await;
-        let eitype_available = self.is_eitype_available().await;
-        let ydotool_available = self.is_ydotool_available().await;
-        let hyprland_available =
-            self.driver_order.contains(&OutputDriver::Hyprland) && self.hyprland.is_available();
-
-        if !wtype_available && !eitype_available && !ydotool_available && !hyprland_available {
-            tracing::debug!(
-                "paste mode unavailable: no keystroke tool available \
-                (wtype needs WAYLAND_DISPLAY, eitype needs libei, ydotool needs daemon running)"
-            );
-            return false;
+        // A keystroke tool, in the order the paste tries them: the first
+        // that is there settles it (the ydotool probe is a process start).
+        for driver in &self.driver_order {
+            let (available, name) = match driver {
+                OutputDriver::Wtype => (self.is_wtype_available().await, "wtype"),
+                OutputDriver::Eitype => (self.is_eitype_available().await, "eitype"),
+                OutputDriver::Ydotool => (self.is_ydotool_available().await, "ydotool"),
+                OutputDriver::Hyprland => (self.hyprland.is_available(), "hyprland"),
+                _ => continue,
+            };
+            if available {
+                tracing::debug!("paste mode available ({name})");
+                return true;
+            }
         }
-
         tracing::debug!(
-            "paste mode available (wtype: {}, eitype: {}, ydotool: {}, hyprland: {})",
-            wtype_available,
-            eitype_available,
-            ydotool_available,
-            hyprland_available
+            "paste mode unavailable: no keystroke tool available \
+            (wtype needs WAYLAND_DISPLAY, eitype needs libei, ydotool needs daemon running)"
         );
-        true
+        false
     }
 
     fn name(&self) -> &'static str {

@@ -99,6 +99,13 @@ impl YdotoolOutput {
     /// Older versions of ydotool don't have this flag and silently ignore it
     /// (exiting with code 0), which can cause subtle issues.
     fn detect_key_hold_support() -> bool {
+        // Asked once per process: every output chain makes a YdotoolOutput,
+        // and this was a blocking process start each time.
+        static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTS.get_or_init(Self::ask_key_hold_support)
+    }
+
+    fn ask_key_hold_support() -> bool {
         std::process::Command::new("ydotool")
             .args(["type", "--help"])
             .output()
@@ -245,15 +252,10 @@ impl TextOutput for YdotoolOutput {
     }
 
     async fn is_available(&self) -> bool {
-        // Check if ydotool exists in PATH
-        let which_result = Command::new("which")
-            .arg("ydotool")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-
-        if !which_result.map(|s| s.success()).unwrap_or(false) {
+        // ydotool on PATH, and a ydotoold socket where ydotool looks for
+        // one: without the socket the probe below can only fail, and it is a
+        // process start on every dictation.
+        if !super::on_path("ydotool") || self.socket_path.is_none() {
             return false;
         }
 

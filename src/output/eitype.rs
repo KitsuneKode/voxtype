@@ -253,14 +253,7 @@ impl TextOutput for EitypeOutput {
 
     async fn is_available(&self) -> bool {
         // Check if eitype exists in PATH
-        Command::new("which")
-            .arg("eitype")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
+        super::on_path("eitype")
     }
 
     fn inserts_directly(&self) -> bool {

@@ -73,6 +73,13 @@ use tokio::process::Command;
 /// 2. `$XDG_RUNTIME_DIR/.ydotool_socket` (ydotool CLI default)
 /// 3. `/tmp/.ydotool_socket` (Fedora / systemd-wide service)
 /// 4. `/run/user/$UID/.ydotool_socket` (fallback if XDG_RUNTIME_DIR unset)
+/// Whether `program` is on PATH: looked up in this process, as `which`
+/// would, without starting one (a process start is several milliseconds,
+/// and drivers check before every dictation they type or paste).
+pub(crate) fn on_path(program: &str) -> bool {
+    which::which(program).is_ok()
+}
+
 pub fn find_ydotool_socket() -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = {
         let mut paths = Vec::new();
