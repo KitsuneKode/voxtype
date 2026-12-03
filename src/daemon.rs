@@ -1660,6 +1660,29 @@ fn recent_context(
 const RECEIPT_WAIT: Duration = Duration::from_millis(300);
 
 /// The stop's final pass: its text, the take's audio, and where its time went.
+/// Said by a stopped take's final pass the moment it has its text, so the
+/// stop does not also wait for the live stream to wind down (a chunk still
+/// decoding on the GPU when the cancel came).
+#[derive(Default)]
+struct FinalPassReady {
+    notify: tokio::sync::Notify,
+    /// The pass decoded text (not silence, not a failure).
+    text: std::sync::atomic::AtomicBool,
+}
+
+impl FinalPassReady {
+    fn done(&self, result: &std::result::Result<Option<String>, String>) {
+        if matches!(result, Ok(Some(text)) if !text.trim().is_empty()) {
+            self.text.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.notify.notify_one();
+    }
+
+    fn has_text(&self) -> bool {
+        self.text.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 type FinalPassTask = tokio::task::JoinHandle<(
     std::result::Result<Option<String>, String>,
     Arc<Vec<f32>>,
@@ -1885,6 +1908,8 @@ pub struct Daemon {
     /// Yields the final text (`None` = keep the streamed text) and the
     /// recording, which `end_streaming` may still need for the VAD gate.
     final_pass_task: Option<FinalPassTask>,
+    /// The running final pass's signal (see [`FinalPassReady`]).
+    final_pass_ready: Option<Arc<FinalPassReady>>,
     /// Complete capture retained for a streaming session. AudioCapture keeps
     /// this independently of the backend tap so a failed stream can fall back
     /// to ordinary batch transcription.
@@ -2290,6 +2315,7 @@ impl Daemon {
             final_pass_busy: Arc::default(),
             queued_final_pass: None,
             final_pass_task: None,
+            final_pass_ready: None,
             streaming_recovery_audio: Vec::new(),
             streaming_stop_deadline: None,
             streaming_recovery_file_output_path: None,
@@ -3667,6 +3693,8 @@ impl Daemon {
         let transcriber_retry = transcriber.clone();
         let cpu = self.final_pass_cpu_fallback();
         let busy = BusyFlag::raise(&self.final_pass_busy);
+        let ready = Arc::new(FinalPassReady::default());
+        self.final_pass_ready = Some(ready.clone());
         self.final_pass_task = Some(tokio::spawn(async move {
             let _busy = busy;
             let started = std::time::Instant::now();
@@ -3723,11 +3751,9 @@ impl Daemon {
                 None => text,
             });
             stages.final_pass_retry_ms = retrying.map(|at| ms(at.elapsed()));
-            (
-                final_pass_text(result, secs, started, " after stop"),
-                captured,
-                stages,
-            )
+            let text = final_pass_text(result, secs, started, " after stop");
+            ready.done(&text);
+            (text, captured, stages)
         }));
     }
 
@@ -4129,6 +4155,9 @@ impl Daemon {
                         secs
                     );
                     let captured = Arc::new(captured);
+                    let ready = Arc::new(FinalPassReady::default());
+                    ready.done(&Ok(Some(text.clone())));
+                    self.final_pass_ready = Some(ready);
                     self.final_pass_task = Some(tokio::spawn(async move {
                         (Ok(Some(text)), captured, Default::default())
                     }));
@@ -4322,6 +4351,16 @@ impl Daemon {
     }
 
     /// Drop the final pass work of the current session (cancel/teardown).
+    /// The stopped take's final pass decoded text and the stream showed
+    /// some: the stream's own end adds nothing (its text is replaced, and a
+    /// take with live text never needs the no-speech check that an empty
+    /// stream gets), so it is not waited for.
+    fn final_pass_settles_the_stream(&self, session: Option<&StreamingSession>) -> bool {
+        self.final_pass_ready.as_ref().is_some_and(|r| r.has_text())
+            && self.final_pass_task.is_some()
+            && session.is_some_and(|s| !s.live_text().trim().is_empty())
+    }
+
     fn abandon_final_pass(&mut self) {
         if let Some(pass) = self.incremental_final_pass.take() {
             pass.abandon();
@@ -4332,6 +4371,7 @@ impl Daemon {
         if let Some(task) = self.final_pass_task.take() {
             task.abort();
         }
+        self.final_pass_ready = None;
     }
 
     /// `[parakeet] streaming_final_pass_skip_when_clean`: the streamed text,
@@ -4618,6 +4658,7 @@ impl Daemon {
         self.stop_streaming_capture(audio_capture, streaming_handle, false)
             .await;
         self.streaming_feed = None;
+        self.final_pass_ready = None;
         let final_audio = self.streaming_final_audio.take();
         if let Some(ref audio) = final_audio {
             let _ = self.save_last_take(Arc::new(audio.clone())).await;
@@ -10657,6 +10698,30 @@ impl Daemon {
                     ).await;
                 }
 
+                // The stopped take's final pass has its text while the live
+                // stream still winds down (a chunk decoding when the cancel
+                // came): its text is not needed, so the take goes on now.
+                _ = async {
+                    match &self.final_pass_ready {
+                        Some(ready) => ready.notify.notified().await,
+                        None => std::future::pending().await,
+                    }
+                }, if state.is_streaming()
+                    && self.streaming_stop_deadline.is_some()
+                    && self.final_pass_ready.is_some() => {
+                    if self.final_pass_settles_the_stream(streaming_session.as_ref()) {
+                        tracing::debug!("Final pass ready; not waiting for the live stream to end");
+                        self.end_streaming(
+                            &mut state,
+                            &mut audio_capture,
+                            &mut streaming_handle,
+                            &mut streaming_session,
+                            &mut streaming_chain,
+                            StreamingEndReason::Completed,
+                        ).await;
+                    }
+                }
+
                 // Check for cancel during transcription
                 _ = transcribing_poll.tick(), if matches!(state, State::Transcribing { .. }) => {
                     if self.queue.cancel_primary() {
@@ -13127,6 +13192,40 @@ while True:
         assert!(!cancel_applies_to(&State::Outputting {
             text: String::new()
         }));
+    }
+
+    /// The stop of 2026-12-03 20:17:53: the final pass had its text 5 ms
+    /// after the stop, and the take waited 194 ms more for the live stream to
+    /// end. A pass with text says so at once, and settles the stream when
+    /// the stream showed words; silence or an empty stream still waits (an
+    /// empty stream gets the no-speech check).
+    #[tokio::test]
+    async fn a_final_pass_with_text_settles_the_stream_at_once() {
+        let mut daemon = Daemon::new(Config::default(), None);
+        let mut live = StreamingSession::new();
+        live.observe_partial_delta(" hello there");
+        let empty = StreamingSession::new();
+
+        daemon.spawn_final_pass(vec![0.1; 16_000], Arc::new(FixedTranscriber("Hello there.")), None);
+        let ready = daemon.final_pass_ready.clone().expect("a signal per pass");
+        tokio::time::timeout(Duration::from_secs(5), ready.notify.notified())
+            .await
+            .expect("the pass says when it has its text");
+        assert!(daemon.final_pass_settles_the_stream(Some(&live)));
+        assert!(!daemon.final_pass_settles_the_stream(Some(&empty)));
+        assert!(!daemon.final_pass_settles_the_stream(None));
+        let (text, _, _) = daemon.final_pass_task.take().unwrap().await.unwrap();
+        assert_eq!(text, Ok(Some("Hello there.".into())));
+
+        // Silence: the stream's end is still waited for.
+        daemon.spawn_final_pass(vec![0.1; 16_000], Arc::new(FixedTranscriber("  ")), None);
+        let ready = daemon.final_pass_ready.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ready.notify.notified())
+            .await
+            .unwrap();
+        assert!(!daemon.final_pass_settles_the_stream(Some(&live)));
+        daemon.abandon_final_pass();
+        assert!(daemon.final_pass_ready.is_none());
     }
 
     struct FixedTranscriber(&'static str);

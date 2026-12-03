@@ -510,6 +510,132 @@ impl PauseLimiter {
     }
 }
 
+/// What a live stream decodes with: the unified model, or a test's fake.
+trait ChunkDecoder {
+    fn transcribe_chunk(&mut self, chunk: &[f32]) -> Result<String, String>;
+    fn flush(&mut self) -> Result<String, String>;
+}
+
+impl ChunkDecoder for ParakeetUnified {
+    fn transcribe_chunk(&mut self, chunk: &[f32]) -> Result<String, String> {
+        ParakeetUnified::transcribe_chunk(self, chunk).map_err(|e| e.to_string())
+    }
+    fn flush(&mut self) -> Result<String, String> {
+        ParakeetUnified::flush(self).map_err(|e| e.to_string())
+    }
+}
+
+/// The stream's decode loop, on a blocking thread: chunks in, deltas out,
+/// `Ended` last. A cancelled stream ends without decoding its buffered
+/// tail: its text is being discarded (cancel) or replaced by the final
+/// pass. The daemon cancels and then drops the audio feed, so the cancel
+/// can arrive while the loop waits for audio: it is checked again when
+/// the feed closes, before the tail would be flushed (a GPU decode the
+/// stop then waited for, 194 ms on 2026-12-03 20:17:53).
+fn run_stream(
+    decoder: &mut dyn ChunkDecoder,
+    mut samples_rx: mpsc::Receiver<Vec<f32>>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    events_tx: mpsc::Sender<StreamingEvent>,
+    mut pauses: PauseLimiter,
+    progress: Arc<Mutex<StreamProgress>>,
+    right_context: usize,
+) {
+    let segment_id: u64 = 0;
+    let runtime = tokio::runtime::Handle::current();
+    let ended = |events_tx: &mpsc::Sender<StreamingEvent>| {
+        let _ = runtime.block_on(events_tx.send(StreamingEvent::Ended));
+    };
+
+    loop {
+        // Check cancel without blocking.
+        match cancel_rx.try_recv() {
+            Ok(()) => {
+                tracing::debug!("Parakeet streaming session cancelled");
+                ended(&events_tx);
+                return;
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                // Sender dropped without sending; treat as cancel.
+                break;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+
+        let chunk = match runtime.block_on(samples_rx.recv()) {
+            Some(c) => c,
+            None => {
+                if matches!(cancel_rx.try_recv(), Ok(())) {
+                    tracing::debug!("Parakeet streaming session cancelled at the end of its audio");
+                    ended(&events_tx);
+                    return;
+                }
+                break; // graceful EOF
+            }
+        };
+
+        if chunk.is_empty() {
+            continue;
+        }
+        let recorded = chunk.len();
+        let chunk = pauses.feed(&chunk);
+        if chunk.is_empty() {
+            if let Ok(mut p) = progress.lock() {
+                p.fed += recorded;
+            }
+            continue;
+        }
+
+        let text = match decoder.transcribe_chunk(&chunk) {
+            Ok(t) => t,
+            Err(e) => {
+                let err = TranscribeError::InferenceFailed(format!(
+                    "ParakeetUnified::transcribe_chunk failed: {}",
+                    e
+                ));
+                let _ = runtime.block_on(events_tx.send(StreamingEvent::Error(err)));
+                ended(&events_tx);
+                return;
+            }
+        };
+
+        if let Ok(mut p) = progress.lock() {
+            p.fed += recorded;
+            if !text.is_empty() {
+                p.text.push_str(&text);
+                p.text_through = p.fed.saturating_sub(right_context);
+            }
+        }
+
+        // Every non-empty delta is new text. Comparing against the
+        // previous delta (as a cumulative-transcript backend would)
+        // drops genuine repeats like "no, no" spoken across chunks.
+        if !text.is_empty() {
+            let _ = runtime.block_on(events_tx.send(StreamingEvent::Partial { text, segment_id }));
+        }
+    }
+
+    // Drain any buffered audio with flush() on close. The tail is a
+    // delta too, so it is not trimmed: its leading space is the word
+    // boundary with the text already emitted. On failure nothing new
+    // was decoded, so there is no tail to send.
+    let final_text = match decoder.flush() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("ParakeetUnified::flush failed: {}", e);
+            String::new()
+        }
+    };
+
+    if !final_text.is_empty() {
+        let _ = runtime.block_on(events_tx.send(StreamingEvent::Final {
+            text: final_text,
+            segment_id,
+        }));
+    }
+    ended(&events_tx);
+}
+
 impl StreamingTranscriber for ParakeetStreamingTranscriber {
     fn stream_progress(&self) -> Option<StreamProgress> {
         let current = self.progress.lock().ok()?.clone();
@@ -519,7 +645,7 @@ impl StreamingTranscriber for ParakeetStreamingTranscriber {
 
     fn start_stream(
         &self,
-        mut samples_rx: mpsc::Receiver<Vec<f32>>,
+        samples_rx: mpsc::Receiver<Vec<f32>>,
     ) -> Result<StreamHandle, TranscribeError> {
         // Spawn a fresh ParakeetUnified instance for this session.
         let mut unified =
@@ -536,98 +662,21 @@ impl StreamingTranscriber for ParakeetStreamingTranscriber {
             *slot = progress.clone();
         }
         let right_context = self.streaming_config.right_context_samples();
-        let mut pauses = PauseLimiter::new(self.max_pause);
+        let pauses = PauseLimiter::new(self.max_pause);
 
         let (events_tx, events_rx) = mpsc::channel::<StreamingEvent>(64);
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
 
         let task = tokio::task::spawn_blocking(move || -> Result<(), TranscribeError> {
-            let segment_id: u64 = 0;
-            let runtime = tokio::runtime::Handle::current();
-
-            loop {
-                // Check cancel without blocking. A cancelled stream ends at
-                // once, without decoding its buffered tail: its text is
-                // being discarded (cancel) or replaced by the final pass.
-                match cancel_rx.try_recv() {
-                    Ok(()) => {
-                        tracing::debug!("Parakeet streaming session cancelled");
-                        let _ = runtime.block_on(events_tx.send(StreamingEvent::Ended));
-                        return Ok(());
-                    }
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        // Sender dropped without sending; treat as cancel.
-                        break;
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => {}
-                }
-
-                let chunk = match runtime.block_on(samples_rx.recv()) {
-                    Some(c) => c,
-                    None => break, // graceful EOF
-                };
-
-                if chunk.is_empty() {
-                    continue;
-                }
-                let recorded = chunk.len();
-                let chunk = pauses.feed(&chunk);
-                if chunk.is_empty() {
-                    if let Ok(mut p) = progress.lock() {
-                        p.fed += recorded;
-                    }
-                    continue;
-                }
-
-                let text = match unified.transcribe_chunk(&chunk) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let err = TranscribeError::InferenceFailed(format!(
-                            "ParakeetUnified::transcribe_chunk failed: {}",
-                            e
-                        ));
-                        let _ = runtime.block_on(events_tx.send(StreamingEvent::Error(err)));
-                        let _ = runtime.block_on(events_tx.send(StreamingEvent::Ended));
-                        return Ok(());
-                    }
-                };
-
-                if let Ok(mut p) = progress.lock() {
-                    p.fed += recorded;
-                    if !text.is_empty() {
-                        p.text.push_str(&text);
-                        p.text_through = p.fed.saturating_sub(right_context);
-                    }
-                }
-
-                // Every non-empty delta is new text. Comparing against the
-                // previous delta (as a cumulative-transcript backend would)
-                // drops genuine repeats like "no, no" spoken across chunks.
-                if !text.is_empty() {
-                    let _ = runtime
-                        .block_on(events_tx.send(StreamingEvent::Partial { text, segment_id }));
-                }
-            }
-
-            // Drain any buffered audio with flush() on close. The tail is a
-            // delta too, so it is not trimmed: its leading space is the word
-            // boundary with the text already emitted. On failure nothing new
-            // was decoded, so there is no tail to send.
-            let final_text = match unified.flush() {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("ParakeetUnified::flush failed: {}", e);
-                    String::new()
-                }
-            };
-
-            if !final_text.is_empty() {
-                let _ = runtime.block_on(events_tx.send(StreamingEvent::Final {
-                    text: final_text,
-                    segment_id,
-                }));
-            }
-            let _ = runtime.block_on(events_tx.send(StreamingEvent::Ended));
+            run_stream(
+                &mut unified,
+                samples_rx,
+                cancel_rx,
+                events_tx,
+                pauses,
+                progress,
+                right_context,
+            );
             Ok(())
         });
 
@@ -654,6 +703,92 @@ impl StreamingTranscriber for ParakeetStreamingTranscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decoder that says "w" per chunk and "tail" on flush, counting flushes.
+    struct Fake(Arc<std::sync::atomic::AtomicU32>);
+
+    impl ChunkDecoder for Fake {
+        fn transcribe_chunk(&mut self, _: &[f32]) -> Result<String, String> {
+            Ok(" w".into())
+        }
+        fn flush(&mut self) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(" tail".into())
+        }
+    }
+
+    /// Run the loop on a blocking thread as `start_stream` does; `stop` is
+    /// what the daemon does at the end. Returns the events and the flushes.
+    async fn stream(
+        stop: impl FnOnce(mpsc::Sender<Vec<f32>>, oneshot::Sender<()>),
+    ) -> (Vec<StreamingEvent>, u32) {
+        let (samples_tx, samples_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let flushes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut fake = Fake(flushes.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            run_stream(
+                &mut fake,
+                samples_rx,
+                cancel_rx,
+                events_tx,
+                PauseLimiter::new(usize::MAX),
+                Arc::default(),
+                0,
+            )
+        });
+        samples_tx.send(vec![0.1; 160]).await.unwrap();
+        // The loop has decoded the chunk and waits for the next one.
+        let first = events_rx.recv().await.unwrap();
+        stop(samples_tx, cancel_tx);
+        task.await.unwrap();
+        let mut events = vec![first];
+        while let Some(e) = events_rx.recv().await {
+            events.push(e);
+        }
+        (events, flushes.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn kinds(events: &[StreamingEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|e| match e {
+                StreamingEvent::Partial { .. } => "partial",
+                StreamingEvent::Final { .. } => "final",
+                StreamingEvent::Ended => "ended",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// The daemon's stop with a final pass: cancel, then drop the feed,
+    /// while the loop waits for audio. It ends without decoding the tail
+    /// (it used to flush first, and the stop waited for that decode).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_stream_ends_without_decoding_its_tail() {
+        let (events, flushes) = stream(|samples, cancel| {
+            cancel.send(()).unwrap();
+            drop(samples);
+        })
+        .await;
+        assert_eq!(kinds(&events), ["partial", "ended"]);
+        assert_eq!(flushes, 0);
+    }
+
+    /// A stop that keeps the stream's text (no final pass): the feed
+    /// closes, and the buffered tail is decoded and sent before Ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_whose_audio_ends_decodes_its_tail() {
+        let (events, flushes) = stream(|samples, cancel| {
+            drop(samples);
+            // The daemon keeps the cancel sender until the session ends.
+            std::mem::forget(cancel);
+        })
+        .await;
+        assert_eq!(kinds(&events), ["partial", "final", "ended"]);
+        assert_eq!(flushes, 1);
+    }
 
     /// Smoke test that the type and trait signatures compile. Real model-
     /// driven tests require ONNX runtime + a downloaded model and live in
