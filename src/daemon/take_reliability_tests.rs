@@ -550,6 +550,7 @@ async fn a_final_pass_the_gpu_cannot_do_runs_on_the_cpu() {
         16000,
         started,
         Some((cpu.fallback(), Config::default())),
+        Vec::new(),
     )
     .await;
     assert_eq!(text.unwrap(), "the whole take");
@@ -564,6 +565,7 @@ async fn a_final_pass_the_gpu_cannot_do_runs_on_the_cpu() {
         16000,
         started,
         Some((failing.fallback(), Config::default())),
+        Vec::new(),
     )
     .await;
     assert!(

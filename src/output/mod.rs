@@ -804,36 +804,123 @@ pub async fn output_with_fallback_report(
         }
     }
 
-    // Run pre-output hook if configured (e.g., switch to modifier-suppressing submap)
-    if let Some(cmd) = options.pre_output_command {
-        if let Err(e) = run_hook(cmd, "pre_output").await {
-            tracing::warn!("{}", e);
-            // Continue anyway - best effort
-        }
+    let mut hooks = OutputHooks::new(options.pre_output_command, options.post_output_command);
+    if chain
+        .first()
+        .is_none_or(|driver| driver.name() != "preedit")
+    {
+        hooks.begin().await;
     }
-
     let (report, result) = fallback::run_chain(
         chain,
         &normalized_text,
         skip_keystroke_methods,
         options.history_context,
+        &mut hooks,
     )
     .await;
+    hooks.finish().await;
 
-    // Run post-output hook if configured (e.g., reset submap)
-    // Always run this, even on failure, to ensure cleanup
-    if let Some(cmd) = options.post_output_command {
-        if let Err(e) = run_hook(cmd, "post_output").await {
-            tracing::warn!("{}", e);
+    (report, result)
+}
+
+/// Bracket delivery using keyboard tools (including preedit auto-submit).
+/// A pure input-method commit can deliver before the hooks are needed.
+struct OutputHooks<'a> {
+    pre: Option<&'a str>,
+    post: Option<&'a str>,
+    begun: bool,
+}
+
+impl<'a> OutputHooks<'a> {
+    fn new(pre: Option<&'a str>, post: Option<&'a str>) -> Self {
+        Self {
+            pre,
+            post,
+            begun: false,
         }
     }
 
-    (report, result)
+    async fn before_driver(&mut self, driver: &dyn TextOutput) {
+        if driver.name() != "preedit" {
+            self.begin().await;
+        }
+    }
+
+    async fn begin(&mut self) {
+        if std::mem::replace(&mut self.begun, true) {
+            return;
+        }
+        if let Some(cmd) = self.pre {
+            if let Err(e) = run_hook(cmd, "pre_output").await {
+                tracing::warn!("{e}");
+            }
+        }
+    }
+
+    async fn finish(self) {
+        if self.begun {
+            if let Some(cmd) = self.post {
+                if let Err(e) = run_hook(cmd, "post_output").await {
+                    tracing::warn!("{e}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pure_ime_delivery_skips_submap_hooks_but_keyboard_fallback_runs_them() {
+        struct Driver(&'static str, bool);
+        #[async_trait::async_trait]
+        impl TextOutput for Driver {
+            async fn output(&self, _: &str) -> Result<(), OutputError> {
+                if self.1 {
+                    Ok(())
+                } else {
+                    Err(OutputError::AllMethodsFailed)
+                }
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("hooks");
+        let pre = format!("echo pre >> '{}'", log.display());
+        let post = format!("echo post >> '{}'", log.display());
+        let options = OutputOptions {
+            history_context: None,
+            pre_output_command: Some(&pre),
+            post_output_command: Some(&post),
+            wait_for_modifier_release: false,
+            modifier_release_timeout: std::time::Duration::ZERO,
+        };
+        for committed in [true, false] {
+            let chain: Vec<Box<dyn TextOutput>> = vec![
+                Box::new(Driver("preedit", committed)),
+                Box::new(Driver("wtype", true)),
+            ];
+            let delivered = deliver_with_fallback(&chain, "synthetic", options.clone())
+                .await
+                .unwrap();
+            if committed {
+                assert_eq!(delivered.driver, "preedit");
+                assert!(!log.exists());
+            } else {
+                assert_eq!(delivered.driver, "wtype");
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), "pre\npost\n");
+            }
+        }
+    }
 
     /// Dictated words reach a typing tool on stdin; its arguments never hold them.
     #[tokio::test]

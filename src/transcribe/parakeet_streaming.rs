@@ -39,6 +39,7 @@ use super::vocab_rescore::{self, SpanScorer, TermSource};
 use super::{TimedSegment, Transcriber};
 use crate::config::ParakeetConfig;
 use crate::error::TranscribeError;
+use crate::text::vocabulary::VocabularyTerm;
 use parakeet_rs::{
     ExecutionConfig, OfflineDecode, ParakeetUnified, ParakeetUnifiedHandle, UnifiedStreamingConfig,
 };
@@ -67,8 +68,8 @@ pub struct ParakeetStreamingTranscriber {
     progress: Mutex<Arc<Mutex<StreamProgress>>>,
     /// `[parakeet] streaming_max_pause_secs`, in samples (0 = off).
     max_pause: usize,
-    /// `[parakeet] vocabulary_file` / `corrections_file` (None = off).
-    vocabulary: Option<TermSource>,
+    /// Profile hints plus the optional Parakeet vocabulary and corrections files.
+    vocabulary: TermSource,
     vocabulary_boost: f32,
     /// What the model runs on (see [`super::parakeet::execution_label`]).
     backend: &'static str,
@@ -245,9 +246,21 @@ impl Transcriber for ParakeetStreamingTranscriber {
     }
 
     fn set_vocabulary(&self, terms: &[String]) {
-        if let Some(vocabulary) = &self.vocabulary {
-            vocabulary.set_profile_terms(terms);
-        }
+        self.set_profile_vocabulary(
+            &terms
+                .iter()
+                .cloned()
+                .map(VocabularyTerm::from)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn set_profile_vocabulary(&self, terms: &[VocabularyTerm]) -> bool {
+        self.vocabulary.set_profile_terms(terms)
+    }
+
+    fn uses_acoustic_vocabulary(&self) -> bool {
+        true
     }
 
     fn runtime_metadata(&self) -> super::RuntimeMetadata {
@@ -281,6 +294,7 @@ impl ParakeetStreamingTranscriber {
         } else {
             vec![(0, samples.len())]
         };
+        let terms = self.vocabulary.terms();
         let mut parts = Vec::with_capacity(segments.len());
         for (start, end) in segments {
             // transcribe_audio resets the instance first, so no state from
@@ -288,14 +302,10 @@ impl ParakeetStreamingTranscriber {
             let piece = &samples[start..end];
             let pad = ends_recording && end == samples.len() && ends_in_speech(piece);
             batch.set_offline_trailing_silence(if pad { self.pad } else { 0 });
-            let terms = self
-                .vocabulary
-                .as_ref()
-                .map(|v| v.terms())
-                .filter(|t| !t.is_empty());
-            let piece = match terms {
-                Some(terms) => self.decode_with_vocabulary(&mut batch, piece, &terms),
-                None => batch.transcribe_audio(piece.to_vec(), 16000, 1),
+            let piece = if terms.is_empty() {
+                batch.transcribe_audio(piece.to_vec(), 16000, 1)
+            } else {
+                self.decode_with_vocabulary(&mut batch, piece, &terms)
             }
             .map_err(|e| {
                 TranscribeError::InferenceFailed(format!("ParakeetUnified inference failed: {}", e))
@@ -330,14 +340,7 @@ impl ParakeetStreamingTranscriber {
             &scorer,
         ) {
             Some((ids, replacements)) => {
-                for r in &replacements {
-                    tracing::info!(
-                        "Parakeet vocabulary: {:?} -> {:?} ({:+.1} nats)",
-                        crate::logging::content(&r.heard),
-                        r.term,
-                        r.margin
-                    );
-                }
+                tracing::info!(count = replacements.len(), "Parakeet vocabulary applied");
                 ids
             }
             None => decode.tokens.iter().map(|t| t.0).collect(),

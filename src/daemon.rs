@@ -29,7 +29,7 @@ use crate::output::streaming::StreamingSession;
 use crate::output::take::TakeIdentity;
 use crate::output::TextOutput;
 use crate::state::{ChunkResult, State};
-use crate::text::vocabulary::Vocabulary;
+use crate::text::vocabulary::{Vocabulary, VocabularyTerm};
 use crate::text::TextProcessor;
 use crate::transcribe::{StreamHandle, StreamingEvent, Transcriber};
 use pidlock::Pidlock;
@@ -725,6 +725,7 @@ async fn retry_failed_final_pass(
     sample_rate: u32,
     started: std::time::Instant,
     cpu: Option<(CpuFallback, Config)>,
+    vocabulary: Vec<VocabularyTerm>,
 ) -> std::result::Result<String, crate::error::TranscribeError> {
     let error = match first {
         Ok(text) => return Ok(text),
@@ -747,7 +748,7 @@ async fn retry_failed_final_pass(
         // The same model on the CPU decodes the take instead.
         match (pieces, cpu) {
             (Err(error), Some((cpu, config))) => {
-                transcribe_with_cpu_fallback(Err(error), &cpu, &config, &audio)
+                transcribe_with_cpu_fallback(Err(error), &cpu, &config, &audio, &vocabulary)
             }
             (pieces, _) => pieces,
         }
@@ -1694,6 +1695,7 @@ fn transcribe_with_cpu_fallback(
     cpu: &CpuFallback,
     config: &Config,
     audio: &[f32],
+    vocabulary: &[VocabularyTerm],
 ) -> TranscriptionResult {
     let error = match first.and_then(|t| t.transcribe(audio)) {
         Ok(text) => return Ok(text),
@@ -1703,7 +1705,10 @@ fn transcribe_with_cpu_fallback(
         return Err(error);
     };
     tracing::warn!("Transcription failed ({error}); transcribing the take on the CPU");
-    match fallback.and_then(|t| t.transcribe(audio)) {
+    match fallback.and_then(|t| {
+        t.set_profile_vocabulary(vocabulary);
+        t.transcribe(audio)
+    }) {
         Ok(text) => {
             tracing::info!("The CPU transcribed the take");
             Ok(text)
@@ -1770,7 +1775,7 @@ pub struct Daemon {
     /// for it. See `override_text_is_english`.
     session_text_is_english: bool,
     /// Vocabulary matchers keyed by profile name, prepared at startup and
-    /// again at the start of a take when the profile's `terms_file` changed.
+    /// again when preparing or finalizing a take if its `terms_file` changed.
     profile_vocabularies: HashMap<String, Vocabulary>,
     /// Modification time of each profile's `terms_file` as last loaded.
     profile_vocabulary_stamps: HashMap<String, Option<std::time::SystemTime>>,
@@ -3404,6 +3409,7 @@ impl Daemon {
         }
 
         if audio_capture.is_some() {
+            transcriber.set_profile_vocabulary(&self.active_profile_vocabulary_terms());
             let Some(streaming) = transcriber.as_streaming() else {
                 tracing::error!("Loaded model does not support streaming");
                 self.fail_streaming_load(
@@ -3588,6 +3594,15 @@ impl Daemon {
         transcriber: Arc<dyn Transcriber>,
         incremental: Option<crate::transcribe::incremental::IncrementalFinalPass>,
     ) {
+        let vocabulary = self.active_profile_vocabulary_terms();
+        let incremental = if transcriber.set_profile_vocabulary(&vocabulary) {
+            if let Some(pass) = incremental {
+                pass.abandon();
+            }
+            None
+        } else {
+            incremental
+        };
         let sample_rate = self.config.audio.sample_rate;
         let secs = captured.len() as f32 / sample_rate as f32;
         let captured = Arc::new(captured);
@@ -3631,13 +3646,20 @@ impl Daemon {
                 }
             };
             let retrying = first.is_err().then(std::time::Instant::now);
-            let result =
-                retry_failed_final_pass(first, transcriber_retry, rest, sample_rate, started, cpu)
-                    .await
-                    .map(|text| match parts {
-                        Some(parts) => crate::transcribe::incremental::Finished::text(parts, &text),
-                        None => text,
-                    });
+            let result = retry_failed_final_pass(
+                first,
+                transcriber_retry,
+                rest,
+                sample_rate,
+                started,
+                cpu,
+                vocabulary,
+            )
+            .await
+            .map(|text| match parts {
+                Some(parts) => crate::transcribe::incremental::Finished::text(parts, &text),
+                None => text,
+            });
             stages.final_pass_retry_ms = retrying.map(|at| ms(at.elapsed()));
             (
                 final_pass_text(result, secs, started, " after stop"),
@@ -4139,7 +4161,7 @@ impl Daemon {
     /// when it can be delivered instead of the final pass (see
     /// [`crate::transcribe::stream_is_clean`]).
     fn clean_streamed_text(
-        &self,
+        &mut self,
         transcriber: &dyn Transcriber,
         captured: &[f32],
     ) -> Option<String> {
@@ -4149,6 +4171,9 @@ impl Daemon {
                 && p.vocabulary_file.is_none()
                 && p.corrections_file.is_none()
         }) {
+            return None;
+        }
+        if !self.active_profile_vocabulary_terms().is_empty() {
             return None;
         }
         // A stream that took more audio than this take is a stale one.
@@ -4175,7 +4200,7 @@ impl Daemon {
     /// every word. Returns `None` (keep the streamed text) when the option
     /// is off, the recording is over the length limit, or the pass fails or
     /// comes back empty.
-    async fn final_pass(&self, audio: Vec<f32>) -> Option<String> {
+    async fn final_pass(&mut self, audio: Vec<f32>) -> Option<String> {
         let max_secs = self.config.parakeet.as_ref()?.streaming_final_pass_max_secs;
         let secs = audio.len() as f32 / self.config.audio.sample_rate as f32;
         if audio.is_empty() || secs > max_secs {
@@ -4183,6 +4208,8 @@ impl Daemon {
             return None;
         }
         let transcriber = self.transcriber_preloaded.clone()?;
+        let vocabulary = self.active_profile_vocabulary_terms();
+        transcriber.set_profile_vocabulary(&vocabulary);
         let started = std::time::Instant::now();
         let audio = Arc::new(audio);
         let transcriber_retry = transcriber.clone();
@@ -4198,9 +4225,16 @@ impl Daemon {
         let retrying = first.is_err().then(std::time::Instant::now);
         let sample_rate = self.config.audio.sample_rate;
         let cpu = self.final_pass_cpu_fallback();
-        let result =
-            retry_failed_final_pass(first, transcriber_retry, audio, sample_rate, started, cpu)
-                .await;
+        let result = retry_failed_final_pass(
+            first,
+            transcriber_retry,
+            audio,
+            sample_rate,
+            started,
+            cpu,
+            vocabulary,
+        )
+        .await;
         let retry_ms = retrying.map(|at| at.elapsed().as_millis() as u64);
         let done_at = Instant::now();
         self.note_take_counts(|c| {
@@ -4862,6 +4896,7 @@ impl Daemon {
         self.update_state("transcribing");
 
         let preloaded = self.transcriber_preloaded.clone();
+        let vocabulary = self.active_profile_vocabulary_terms();
         let running_config = self.config.clone();
         let mut whisper_config = self.config.clone();
         whisper_config.engine = crate::config::TranscriptionEngine::Whisper;
@@ -4888,7 +4923,10 @@ impl Daemon {
             });
             // The GPU that failed the stream may fail this too; the same
             // model on the CPU is the last thing tried.
-            transcribe_with_cpu_fallback(first, &cpu, &running_config, &samples)
+            let first = first.inspect(|t| {
+                t.set_profile_vocabulary(&vocabulary);
+            });
+            transcribe_with_cpu_fallback(first, &cpu, &running_config, &samples, &vocabulary)
         }));
         send_notification(
             "Dictation Recovered",
@@ -5361,14 +5399,14 @@ impl Daemon {
         self.recording_profile = None;
     }
 
-    fn active_profile_vocabulary_terms(&mut self) -> Vec<String> {
-        if let Some(name) = self.recording_profile() {
-            self.refresh_profile_vocabulary(&name);
-        }
-        self.recording_profile()
-            .as_ref()
-            .and_then(|name| self.profile_vocabularies.get(name))
-            .map(|vocabulary| vocabulary.terms().map(str::to_string).collect())
+    fn active_profile_vocabulary_terms(&mut self) -> Vec<VocabularyTerm> {
+        let Some(name) = self.recording_profile() else {
+            return Vec::new();
+        };
+        self.refresh_profile_vocabulary(&name);
+        self.profile_vocabularies
+            .get(&name)
+            .map(|vocabulary| vocabulary.entries().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -5438,7 +5476,7 @@ impl Daemon {
                     self.model_load_task = Some(tokio::task::spawn_blocking(move || {
                         let mut temp_manager = ModelManager::new(&config, config_path);
                         let transcriber = temp_manager.get_transcriber(model_to_load.as_deref())?;
-                        transcriber.set_vocabulary(&vocabulary);
+                        transcriber.set_profile_vocabulary(&vocabulary);
                         Ok(transcriber)
                     }));
                 }
@@ -5457,7 +5495,7 @@ impl Daemon {
                     self.model_load_task = Some(tokio::task::spawn_blocking(move || {
                         let transcriber: Arc<dyn Transcriber> =
                             Arc::from(crate::transcribe::create_transcriber(&config)?);
-                        transcriber.set_vocabulary(&vocabulary);
+                        transcriber.set_profile_vocabulary(&vocabulary);
                         Ok(transcriber)
                     }));
                 }
@@ -5490,7 +5528,7 @@ impl Daemon {
                 | crate::config::TranscriptionEngine::Soniox => {
                     if let Some(ref t) = self.transcriber_preloaded {
                         let transcriber = t.clone();
-                        transcriber.set_vocabulary(&vocabulary);
+                        transcriber.set_profile_vocabulary(&vocabulary);
                         tokio::task::spawn_blocking(move || {
                             transcriber.prepare();
                         });
@@ -5780,12 +5818,12 @@ impl Daemon {
         name: &str,
         engine: crate::config::TranscriptionEngine,
         model: &str,
-        vocabulary: Vec<String>,
+        vocabulary: Vec<VocabularyTerm>,
     ) {
         if let Some((cached, transcriber)) = &self.override_cache {
             if cached == name {
                 let transcriber = transcriber.clone();
-                transcriber.set_vocabulary(&vocabulary);
+                transcriber.set_profile_vocabulary(&vocabulary);
                 tokio::task::spawn_blocking(move || transcriber.prepare());
                 return;
             }
@@ -5800,7 +5838,7 @@ impl Daemon {
             tokio::task::spawn_blocking(move || {
                 let transcriber: Arc<dyn Transcriber> =
                     Arc::from(crate::transcribe::create_transcriber(&config)?);
-                transcriber.set_vocabulary(&vocabulary);
+                transcriber.set_profile_vocabulary(&vocabulary);
                 transcriber.prepare();
                 Ok(transcriber)
             }),
@@ -5932,7 +5970,7 @@ impl Daemon {
                         name,
                         engine
                     );
-                    transcriber.set_vocabulary(&vocabulary);
+                    transcriber.set_profile_vocabulary(&vocabulary);
                     return Ok(transcriber);
                 }
                 Ok(_) => {}
@@ -5948,7 +5986,7 @@ impl Daemon {
                 match task.await {
                     Ok(Ok(transcriber)) => {
                         tracing::info!("Model loaded successfully");
-                        transcriber.set_vocabulary(&vocabulary);
+                        transcriber.set_profile_vocabulary(&vocabulary);
                         Ok(transcriber)
                     }
                     Ok(Err(e)) => {
@@ -5984,7 +6022,7 @@ impl Daemon {
                 | crate::config::TranscriptionEngine::OpenVino
                 | crate::config::TranscriptionEngine::Soniox => {
                     if let Some(t) = self.transcriber_preloaded.clone() {
-                        t.set_vocabulary(&vocabulary);
+                        t.set_profile_vocabulary(&vocabulary);
                         self.touch_transcriber_used();
                         Ok(t)
                     } else {
@@ -6001,7 +6039,7 @@ impl Daemon {
                         match created {
                             Ok(Ok(t)) => {
                                 let t: Arc<dyn Transcriber> = Arc::from(t);
-                                t.set_vocabulary(&vocabulary);
+                                t.set_profile_vocabulary(&vocabulary);
                                 self.transcriber_preloaded = Some(t.clone());
                                 self.publish_engine_backend();
                                 self.touch_transcriber_used();
@@ -6036,7 +6074,7 @@ impl Daemon {
                     if let Some(ref mut mm) = self.model_manager {
                         match mm.get_prepared_transcriber(model_override) {
                             Ok(t) => {
-                                t.set_vocabulary(&vocabulary);
+                                t.set_profile_vocabulary(&vocabulary);
                                 Ok(t)
                             }
                             Err(e) => {
@@ -7892,8 +7930,14 @@ impl Daemon {
             Some(_) => Arc::new(|_: &Config| None),
         };
         let config = self.config.clone();
+        let vocabulary: Vec<_> = self
+            .recording_profile
+            .as_ref()
+            .and_then(|name| self.profile_vocabularies.get(name))
+            .map(|vocabulary| vocabulary.entries().cloned().collect())
+            .unwrap_or_default();
         self.transcription_task = Some(tokio::task::spawn_blocking(move || {
-            transcribe_with_cpu_fallback(first, &cpu, &config, &samples)
+            transcribe_with_cpu_fallback(first, &cpu, &config, &samples, &vocabulary)
         }));
     }
 
@@ -8149,9 +8193,20 @@ impl Daemon {
                     }
 
                     // Apply text processing (replacements, punctuation)
-                    let vocabulary = profile_override
-                        .as_ref()
-                        .and_then(|name| self.profile_vocabularies.get(name));
+                    let acoustic_vocabulary = active_transcriber.as_ref().map_or_else(
+                        || {
+                            self.recording_engine == "parakeet"
+                                && self.parakeet_streaming_configured()
+                        },
+                        |t| t.uses_acoustic_vocabulary(),
+                    );
+                    let vocabulary = if acoustic_vocabulary {
+                        None
+                    } else {
+                        profile_override
+                            .as_ref()
+                            .and_then(|name| self.profile_vocabularies.get(name))
+                    };
                     let processed_text = self.text_processor.process_recording(
                         &text,
                         vocabulary,
@@ -11446,7 +11501,7 @@ while True:
                 "calendar".to_string(),
                 Profile {
                     vocabulary: VocabularyConfig {
-                        terms: vec!["PipeWire".to_string()],
+                        terms: vec!["Voxtype".to_string()],
                         terms_file: None,
                     },
                     post_process_command: Some("sed 's/^/CALENDAR:/'".to_string()),
@@ -11468,7 +11523,11 @@ while True:
         /// Transcriber prep, which reads the profile's vocabulary again
         /// once the recording stops.
         fn prepare_transcriber(daemon: &mut Daemon) -> Vec<String> {
-            daemon.active_profile_vocabulary_terms()
+            daemon
+                .active_profile_vocabulary_terms()
+                .into_iter()
+                .map(|term| term.text)
+                .collect()
         }
 
         async fn deliver(daemon: &mut Daemon, spoken: &str) {
@@ -11519,13 +11578,90 @@ while True:
 
             cli_names_profile("calendar");
             daemon.prepare_for_recording(None);
-            assert_eq!(prepare_transcriber(&mut daemon), vec!["PipeWire"]);
-            deliver(&mut daemon, "pipe wire works").await;
+            assert_eq!(prepare_transcriber(&mut daemon), vec!["Voxtype"]);
+            deliver(&mut daemon, "Vox tipe works").await;
 
             assert_eq!(
                 fs::read_to_string(&target).unwrap(),
-                "CALENDAR:PipeWire works\n"
+                "CALENDAR:Voxtype works\n"
             );
+        }
+
+        #[tokio::test]
+        async fn an_acoustically_rescored_take_does_not_get_text_only_spelling_corrections() {
+            if !in_scratch_runtime(
+                "an_acoustically_rescored_take_does_not_get_text_only_spelling_corrections",
+            ) {
+                return;
+            }
+            struct ScoredModel;
+            impl Transcriber for ScoredModel {
+                fn uses_acoustic_vocabulary(&self) -> bool {
+                    true
+                }
+                fn transcribe(&self, _: &[f32]) -> TranscriptionResult {
+                    Ok("Vox tipe works".into())
+                }
+            }
+
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("dictation.txt");
+            let mut daemon = Daemon::new(config(&target), None);
+            cli_names_profile("calendar");
+            daemon.prepare_for_recording(None);
+            daemon.active_transcriber = Some(Arc::new(ScoredModel));
+
+            deliver(&mut daemon, "Vox tipe works").await;
+            assert_eq!(
+                fs::read_to_string(target).unwrap(),
+                "CALENDAR:Vox tipe works\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn final_pass_receives_terms_written_after_take_start() {
+            if !in_scratch_runtime("final_pass_receives_terms_written_after_take_start") {
+                return;
+            }
+            use crate::text::vocabulary::TermTier;
+            #[derive(Default)]
+            struct TermsModel(std::sync::Mutex<Vec<VocabularyTerm>>);
+            impl Transcriber for TermsModel {
+                fn set_profile_vocabulary(&self, terms: &[VocabularyTerm]) -> bool {
+                    let mut old = self.0.lock().unwrap();
+                    let changed = old.as_slice() != terms;
+                    *old = terms.to_vec();
+                    changed
+                }
+                fn transcribe(&self, _: &[f32]) -> TranscriptionResult {
+                    let terms = self.0.lock().unwrap();
+                    assert_eq!(
+                        terms.as_slice(),
+                        [VocabularyTerm {
+                            text: "HiveMind".into(),
+                            tier: TermTier::Screen,
+                        }]
+                    );
+                    Ok("synthetic result".into())
+                }
+            }
+
+            let dir = TempDir::new().unwrap();
+            let terms = dir.path().join("terms.json");
+            let mut config = config(&dir.path().join("dictation.txt"));
+            config.profiles.get_mut("calendar").unwrap().vocabulary = VocabularyConfig {
+                terms: vec![],
+                terms_file: Some(terms.clone()),
+            };
+            let mut daemon = Daemon::new(config, None);
+            cli_names_profile("calendar");
+            daemon.prepare_for_recording(None);
+            assert!(prepare_transcriber(&mut daemon).is_empty());
+
+            fs::write(terms, r#"[{"text":"HiveMind","tier":"screen"}]"#).unwrap();
+            daemon.spawn_final_pass(vec![0.0; 16000], Arc::new(TermsModel::default()), None);
+            let (text, _, _) = daemon.final_pass_task.take().unwrap().await.unwrap();
+            assert_eq!(text, Ok(Some("synthetic result".into())));
         }
 
         #[tokio::test]
@@ -11653,7 +11789,7 @@ while True:
             let mut state = streaming_state(None);
             let mut session = StreamingSession::new();
             // The event pump looks the vocabulary up for each final segment.
-            for segment in ["pipe wire starts", "pipe wire stops"] {
+            for segment in ["Vox tipe starts", "Vox tipe stops"] {
                 let profile = daemon.recording_profile();
                 let vocabulary = profile
                     .as_ref()
@@ -11670,7 +11806,7 @@ while True:
                     .unwrap();
                 let delivered = typed.lock().unwrap().clone().unwrap();
                 assert!(
-                    delivered.contains("PipeWire"),
+                    delivered.contains("Voxtype"),
                     "{segment:?} -> {delivered:?}"
                 );
             }
@@ -11702,7 +11838,7 @@ while True:
             daemon.prepare_for_recording(None);
             let mut state = streaming_state(Some(target.clone()));
             let mut session = StreamingSession::new();
-            session.commit_segment_silent("pipe wire works");
+            session.commit_segment_silent("Vox tipe works");
             daemon
                 .end_streaming(
                     &mut state,
@@ -11715,7 +11851,7 @@ while True:
                 .await;
 
             assert!(state.is_idle());
-            assert_eq!(fs::read_to_string(&target).unwrap(), "PipeWire works\n");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "Voxtype works\n");
             assert_eq!(daemon.recording_profile(), None, "outlived its dictation");
         }
 
@@ -12800,9 +12936,10 @@ while True:
         let first = fake.transcribe(&audio);
         assert!(first.is_err());
         let started = std::time::Instant::now();
-        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None)
-            .await
-            .unwrap();
+        let text =
+            retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None, Vec::new())
+                .await
+                .unwrap();
         let calls = fake.calls.lock().unwrap().clone();
         assert!(
             calls.len() >= 5,
@@ -12830,7 +12967,9 @@ while True:
         let audio = Arc::new(paused_speech(8));
         let first = fake.transcribe(&audio);
         let started = std::time::Instant::now();
-        let text = retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None).await;
+        let text =
+            retry_failed_final_pass(first, fake.clone(), audio, 16000, started, None, Vec::new())
+                .await;
         assert_eq!(text.unwrap(), "piece1");
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
         assert_eq!(final_pass_text(Ok("  ".into()), 8.0, started, ""), Ok(None));
@@ -14443,8 +14582,13 @@ while True:
                 edit_list: false,
                 ..Default::default()
             });
+        let temp = TempDir::new().unwrap();
+        let hook_log = temp.path().join("hooks-ran");
+        let hook = format!("touch '{}'", hook_log.display());
         let config = crate::config::OutputConfig {
             wait_for_modifier_release: false,
+            pre_output_command: Some(hook.clone()),
+            post_output_command: Some(hook),
             ..Default::default()
         };
         let queue = TakeQueue::new(None);
@@ -14462,6 +14606,7 @@ while True:
             panic!("not delivered");
         };
         assert_eq!(delivered.driver, "preedit");
+        assert!(!hook_log.exists());
         assert_eq!(
             driver.lock().unwrap().1 .0,
             [

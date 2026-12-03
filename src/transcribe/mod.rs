@@ -197,6 +197,25 @@ pub trait Transcriber: Send + Sync {
     /// this; the default leaves engines without one unchanged.
     fn set_vocabulary(&self, _terms: &[String]) {}
 
+    /// Pass source-aware profile hints to the decoder. Return whether an
+    /// existing acoustic decode would need to be redone with these terms.
+    fn set_profile_vocabulary(&self, terms: &[crate::text::vocabulary::VocabularyTerm]) -> bool {
+        use crate::text::vocabulary::TermTier;
+        self.set_vocabulary(
+            &terms
+                .iter()
+                .filter(|t| t.tier != TermTier::Screen)
+                .map(|t| t.text.clone())
+                .collect::<Vec<_>>(),
+        );
+        false
+    }
+
+    /// Whether profile spelling is decided by acoustic rescoring.
+    fn uses_acoustic_vocabulary(&self) -> bool {
+        false
+    }
+
     /// Streaming-capable view of this transcriber, if it supports streaming.
     ///
     /// Returns `None` by default. Streaming-capable backends override this to

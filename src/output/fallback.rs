@@ -516,6 +516,7 @@ pub(super) async fn run_chain(
     text: &str,
     skip_keystroke_methods: bool,
     history_context: Option<&crate::history::recorder::DeliveryContext>,
+    hooks: &mut super::OutputHooks<'_>,
 ) -> (OutputReport, Result<Delivered, OutputError>) {
     let mut report = OutputReport {
         modifier_skip: skip_keystroke_methods,
@@ -541,6 +542,7 @@ pub(super) async fn run_chain(
             continue;
         }
 
+        hooks.before_driver(output.as_ref()).await;
         if let Some(context) = history_context {
             context.capture().await;
         }

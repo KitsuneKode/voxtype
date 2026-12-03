@@ -8,12 +8,13 @@
 //! term is scored both ways by the model itself: log P(pieces) over the
 //! span's encoder frames, from the predictor state at the span's start. The
 //! term replaces the span when
-//! `log P(term) + boost × pieces(term) >= log P(heard)`.
-//! A term the audio does not support stays out however similar its spelling.
+//! `log P(term) + tier-weighted boost >= log P(heard)`.
+//! For common English spans the term must win on its raw score alone.
 //!
 //! The span logic here is model-independent (see [`SpanScorer`]); the
 //! scoring itself lives in the vendored parakeet-rs (`score_pieces`).
 
+use crate::text::vocabulary::{common_word, TermTier, VocabularyTerm};
 use rphonetic::{DoubleMetaphone, Encoder};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -22,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const MAX_SPAN_WORDS: usize = 4;
+/// A raw ratio of about 4.5:1 over the same frames and predictor state.
+/// A small model preference between two spellings is insufficient here.
+const COMMON_PHRASE_MARGIN: f32 = 1.5;
 /// The owner's own terms (vocabulary and corrections) past this are ignored
 /// (with a warning); each adds string comparisons per span, and only the
 /// plausible ones reach the model.
@@ -48,6 +52,7 @@ pub struct Term {
     /// Lowercase letters and digits only.
     key: String,
     words: usize,
+    tier: TermTier,
     primary: String,
     alternate: String,
     /// Keys of known mishearings (`corrections_file`'s `heard` column).
@@ -55,7 +60,7 @@ pub struct Term {
 }
 
 impl Term {
-    fn new(text: &str) -> Option<Self> {
+    fn new(text: &str, tier: TermTier) -> Option<Self> {
         let text = text.trim();
         let key = key_of(text);
         if key.is_empty() {
@@ -68,6 +73,7 @@ impl Term {
             alternate: encoder.encode_alternate(&key),
             words: text.split_whitespace().count().max(1),
             key,
+            tier,
             aliases: Vec::new(),
         })
     }
@@ -83,12 +89,12 @@ fn key_of(text: &str) -> String {
 /// Build the term list from extra terms (the recording profile's, first: a
 /// profile names what this take is about), vocabulary lines (one term per
 /// line, `#` comments) and corrections rows (`heard<TAB>meant<TAB>...`).
-pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec<Term> {
+pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[VocabularyTerm]) -> Vec<Term> {
     let mut terms: Vec<Term> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut skipped = 0usize;
     let (mut profile_count, mut own_count) = (0usize, 0usize);
-    let mut add = |text: &str, alias: Option<&str>, profile: bool| {
+    let mut add = |text: &str, tier: TermTier, alias: Option<&str>, profile: bool| {
         let text = text.trim();
         let (count, cap) = if profile {
             (&mut profile_count, MAX_PROFILE_TERMS)
@@ -102,13 +108,16 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
                 return;
             }
             None => {
-                let Some(term) = Term::new(text) else { return };
+                let Some(term) = Term::new(text, tier) else {
+                    return;
+                };
                 index_of.insert(term.text.clone(), terms.len());
                 terms.push(term);
                 *count += 1;
                 terms.len() - 1
             }
         };
+        terms[index].tier = terms[index].tier.max(tier);
         if let Some(alias) = alias.map(key_of).filter(|a| !a.is_empty()) {
             if !terms[index].aliases.contains(&alias) {
                 terms[index].aliases.push(alias);
@@ -122,16 +131,20 @@ pub fn parse_terms(vocabulary: &str, corrections: &str, extra: &[String]) -> Vec
             .map(str::to_string)
             .collect::<Vec<_>>()
     };
-    for term in extra {
-        add(term, None, true);
+    // The cap gives durable terms priority over transient context. Keep
+    // order within each tier so the writer can rank terms by relevance.
+    for tier in [TermTier::Owner, TermTier::Project, TermTier::Screen] {
+        for term in extra.iter().filter(|term| term.tier == tier) {
+            add(&term.text, term.tier, None, true);
+        }
     }
     for line in lines(vocabulary) {
-        add(&line, None, false);
+        add(&line, TermTier::Owner, None, false);
     }
     for line in lines(corrections) {
         let mut cols = line.split('\t');
         if let (Some(heard), Some(meant)) = (cols.next(), cols.next()) {
-            add(meant, Some(heard), false);
+            add(meant, TermTier::Owner, Some(heard), false);
         }
     }
     if skipped > 0 {
@@ -154,8 +167,8 @@ pub struct TermSource {
 
 #[derive(Default)]
 struct Cache {
-    stamps: Option<(Option<SystemTime>, Option<SystemTime>, Vec<String>)>,
-    profile_terms: Vec<String>,
+    stamps: Option<(Option<SystemTime>, Option<SystemTime>)>,
+    profile_terms: Vec<VocabularyTerm>,
     terms: Arc<Vec<Term>>,
 }
 
@@ -179,26 +192,25 @@ fn read(path: &Option<PathBuf>) -> String {
 }
 
 impl TermSource {
-    /// `None` when neither file is configured (rescoring off).
-    pub fn new(vocabulary_file: Option<&Path>, corrections_file: Option<&Path>) -> Option<Self> {
-        if vocabulary_file.is_none() && corrections_file.is_none() {
-            return None;
-        }
-        Some(Self {
+    pub fn new(vocabulary_file: Option<&Path>, corrections_file: Option<&Path>) -> Self {
+        Self {
             vocabulary_file: vocabulary_file.map(expand_home),
             corrections_file: corrections_file.map(expand_home),
             cache: Mutex::new(Cache::default()),
-        })
+        }
     }
 
-    /// Profile vocabulary for the next recordings, added to the files' terms.
-    /// Set at the start of a recording, so the files are read then and not
-    /// after the stop, when the final pass is waited on.
-    pub fn set_profile_terms(&self, terms: &[String]) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.profile_terms = terms.to_vec();
-            self.refresh(&mut cache);
+    /// Update the profile snapshot. Report changes so the caller can discard
+    /// speculative decodes that used the old terms.
+    pub fn set_profile_terms(&self, terms: &[VocabularyTerm]) -> bool {
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.profile_terms == terms {
+            return false;
         }
+        cache.profile_terms = terms.to_vec();
+        cache.stamps = None;
+        self.refresh(&mut cache);
+        true
     }
 
     /// Current terms. Costs two `stat`s unless a file (or the profile
@@ -215,7 +227,6 @@ impl TermSource {
         let stamps = (
             modified(&self.vocabulary_file),
             modified(&self.corrections_file),
-            cache.profile_terms.clone(),
         );
         if cache.stamps.as_ref() != Some(&stamps) {
             let terms = parse_terms(
@@ -368,9 +379,8 @@ fn is_titlecase(text: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replacement {
     pub tokens: Range<usize>,
-    pub heard: String,
     pub term: String,
-    /// `log P(term) + boost × pieces − log P(heard)`, in nats.
+    /// The accepted score difference, in nats.
     pub margin: f32,
 }
 
@@ -416,6 +426,9 @@ pub fn rescore(
                     .map(|w| key_of(&text_of(&w.tokens)))
                     .collect(),
             );
+            // Check each word separately so "hive mind" is protected
+            // even when the concatenation is absent from the lexicon.
+            let common = candidate_span.words.iter().all(|word| common_word(word));
             let picked: Vec<&Term> = terms
                 .iter()
                 .filter(|t| t.text != heard && plausible(&candidate_span, t))
@@ -446,50 +459,44 @@ pub fn rescore(
             let scores = match scorer.score(span.start, first_frame..end_frame, &candidates) {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!(
-                        "Parakeet vocabulary: scoring {:?} failed: {}",
-                        crate::logging::content(&heard),
-                        e
-                    );
+                    tracing::warn!("Parakeet vocabulary scoring failed: {e}");
                     continue;
                 }
             };
             let heard_score = scores[0];
             let best = kept
                 .iter()
-                .enumerate()
-                .map(|(i, term)| {
-                    // A plain capital is no acoustic evidence: "rust" stays
-                    // "rust" unless the model itself prefers "Rust". Brand
-                    // casing (PipeWire, voxtype) is what the file is for.
-                    let term_boost = if heard.to_lowercase() == term.text.to_lowercase()
-                        && is_titlecase(&term.text)
-                    {
-                        0.0
-                    } else {
-                        boost
-                    };
-                    let boosted = scores[i + 1] + term_boost * candidates[i + 1].len() as f32;
-                    (term, boosted - heard_score, scores[i + 1])
+                .zip(&scores[1..])
+                .filter_map(|(term, &score)| {
+                    let raw_margin = score - heard_score;
+                    if !raw_margin.is_finite() {
+                        return None;
+                    }
+                    if common {
+                        return (raw_margin >= COMMON_PHRASE_MARGIN).then_some((term, raw_margin));
+                    }
+                    // Plain TitleCase gets no bonus for a casing-only edit.
+                    let term_boost =
+                        if heard.eq_ignore_ascii_case(&term.text) && is_titlecase(&term.text) {
+                            0.0
+                        } else {
+                            boost
+                                * match term.tier {
+                                    TermTier::Owner => 1.0,
+                                    TermTier::Project => 0.6,
+                                    TermTier::Screen => 0.35,
+                                }
+                        };
+                    let margin = raw_margin + term_boost;
+                    (margin >= 0.0).then_some((term, margin))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((term, margin, score)) = best {
-                tracing::debug!(
-                    "Parakeet vocabulary: {:?} ({:.2}) vs {:?} ({:.2}): margin {:.2}",
-                    crate::logging::content(&heard),
-                    heard_score,
-                    term.text,
-                    score,
-                    margin
-                );
-                if margin >= 0.0 {
-                    found.push(Replacement {
-                        tokens: span,
-                        heard,
-                        term: term.text.clone(),
-                        margin,
-                    });
-                }
+            if let Some((term, margin)) = best {
+                found.push(Replacement {
+                    tokens: span,
+                    term: term.text.clone(),
+                    margin,
+                });
             }
         }
     }
@@ -674,7 +681,7 @@ mod tests {
             run("by Mana shot today", "Manash", &scores),
             "by Mana shot today"
         );
-        let scores = [("man ash", -3.0), ("Manash", -4.0)];
+        let scores = [("man ash", -4.0), ("Manash", -2.0)];
         assert_eq!(
             run("by man ash today", "Manash", &scores),
             "by Manash today"
@@ -693,6 +700,73 @@ mod tests {
         );
         let scores = [("the", -3.0), ("Theo", -4.0)];
         assert_eq!(run("ask the about it", "Theo", &scores), "ask the about it");
+    }
+
+    #[test]
+    fn common_phrases_require_a_raw_acoustic_win_regardless_of_tier() {
+        for tier in [TermTier::Owner, TermTier::Project, TermTier::Screen] {
+            let terms = [Term::new("HiveMind", tier).unwrap()];
+            let mut fake = Fake::new(&[("hive mind", -4.0), ("HiveMind", -3.0)]);
+            let tokens = fake.decode("hive mind", &["HiveMind"]);
+            assert!(rescore(&tokens, tokens.len(), &terms, 8.0, &fake).is_none());
+            fake.scores.insert("HiveMind".into(), -2.0);
+            assert!(rescore(&tokens, tokens.len(), &terms, 0.0, &fake).is_some());
+        }
+    }
+
+    #[test]
+    fn a_name_gets_one_bonus_regardless_of_piece_count() {
+        let mut fake = Fake::new(&[("Calico", -2.0), ("Kaliko", -5.0)]);
+        let short = fake.id("▁Kaliko");
+        let head = fake.id("▁Ka");
+        let second = fake.id("li");
+        let third = fake.id("ko");
+        let heard = fake.id("▁Calico");
+        let tokens = [(heard, 0)];
+        let terms = [Term::new("Kaliko", TermTier::Owner).unwrap()];
+        assert!(rescore(&tokens, 1, &terms, 2.5, &fake).is_none());
+        fake.pieces[short] = "▁unused".into();
+        // The fake encoder normally uses whole words. Have it return the
+        // pieces by encoding the prepared candidate with this override.
+        struct Split<'a>(&'a Fake, Vec<usize>);
+        impl SpanScorer for Split<'_> {
+            fn piece(&self, id: usize) -> &str {
+                self.0.piece(id)
+            }
+            fn encode(&self, _: &str) -> Vec<usize> {
+                self.1.clone()
+            }
+            fn score(
+                &self,
+                from: usize,
+                frames: Range<usize>,
+                candidates: &[Vec<usize>],
+            ) -> Result<Vec<f32>, String> {
+                self.0.score(from, frames, candidates)
+            }
+        }
+        assert!(rescore(
+            &tokens,
+            1,
+            &terms,
+            2.5,
+            &Split(&fake, vec![head, second, third])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ephemeral_names_get_less_weight_than_project_and_owner_names() {
+        let mut fake = Fake::new(&[("Calico", -2.0), ("Kaliko", -3.25)]);
+        let tokens = fake.decode("Calico", &["Kaliko"]);
+        for (tier, expected) in [
+            (TermTier::Screen, false),
+            (TermTier::Project, true),
+            (TermTier::Owner, true),
+        ] {
+            let terms = [Term::new("Kaliko", tier).unwrap()];
+            assert_eq!(rescore(&tokens, 1, &terms, 2.5, &fake).is_some(), expected);
+        }
     }
 
     #[test]
@@ -719,7 +793,7 @@ mod tests {
         let terms = parse_terms(
             "# x\nGitHub\n\nGitHub\nPR\n",
             "gh\tGitHub\tu\t1\n",
-            &["PR".into(), "Groq".into()],
+            &["PR".to_string().into(), "Groq".to_string().into()],
         );
         let names: Vec<&str> = terms.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(names, ["PR", "Groq", "GitHub"]);
@@ -729,7 +803,11 @@ mod tests {
     #[test]
     fn profile_terms_come_first_and_survive_the_cap() {
         let vocab: String = (0..MAX_TERMS).map(|i| format!("Term{i}\n")).collect();
-        let terms = parse_terms(&vocab, "", &["next window".into(), "Zen".into()]);
+        let terms = parse_terms(
+            &vocab,
+            "",
+            &["next window".to_string().into(), "Zen".to_string().into()],
+        );
         assert_eq!(terms.len(), MAX_TERMS + 2);
         assert_eq!(terms[0].text, "next window");
         assert_eq!(terms[1].text, "Zen");
@@ -737,7 +815,7 @@ mod tests {
 
     #[test]
     fn a_long_profile_list_never_pushes_out_the_owners_corrections() {
-        let profile: Vec<String> = (0..80).map(|i| format!("command{i}")).collect();
+        let profile: Vec<VocabularyTerm> = (0..80).map(|i| format!("command{i}").into()).collect();
         let vocab: String = (0..68).map(|i| format!("Name{i}\n")).collect();
         let corrections: String = (0..43)
             .map(|i| format!("heard{i}\tMeant{i}\tu\t1\n"))
@@ -761,7 +839,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vocabulary.txt");
         std::fs::write(&path, "Kaliko\n").unwrap();
-        let source = TermSource::new(Some(&path), None).unwrap();
+        let source = TermSource::new(Some(&path), None);
         let first = source.terms();
         assert_eq!(first.len(), 1);
         assert!(
@@ -777,7 +855,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
         assert_eq!(source.terms().len(), 2);
-        source.set_profile_terms(&["Ruggedo".into()]);
+        source.set_profile_terms(&["Ruggedo".to_string().into()]);
         assert_eq!(source.terms().len(), 3);
     }
 }

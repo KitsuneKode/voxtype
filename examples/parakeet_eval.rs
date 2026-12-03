@@ -5,6 +5,9 @@
 //! takes (`pad_secs`, `vocabulary_file`, ...) can be compared on the same
 //! audio. Prints one JSON object per file: `{"file", "secs", "ms", "text"}`.
 //!
+//! `EVAL_PROFILE_TERMS` points to a profile vocabulary JSON file. This uses
+//! the same tiered hints as a deferred-commit take.
+//!
 //! With `EVAL_STREAM=1` (streaming models) each file is fed to the live
 //! stream instead, as fast as the stream takes it, and the line also carries
 //! the streamed text and whether the stop would have accepted it without a
@@ -56,6 +59,15 @@ fn main() {
                 .unwrap_or_else(|e| panic!("load: {e}")),
         )
     };
+    if let Some(path) = std::env::var_os("EVAL_PROFILE_TERMS") {
+        let vocabulary =
+            voxtype::text::vocabulary::Vocabulary::load(&voxtype::config::VocabularyConfig {
+                terms_file: Some(path.into()),
+                ..Default::default()
+            })
+            .expect("load profile terms");
+        transcriber.set_profile_vocabulary(&vocabulary.entries().cloned().collect::<Vec<_>>());
+    }
     eprintln!("loaded in {}ms", t.elapsed().as_millis());
 
     if std::env::var_os("EVAL_STREAM").is_some() {

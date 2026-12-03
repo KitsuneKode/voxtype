@@ -2538,7 +2538,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         KeyType::Float { min: 0.0, max: 20.0 },
         "Advanced",
         "Vocabulary boost",
-        "Nats per piece a vocabulary term gets when competing with what was heard.",
+        "Maximum nats of bias per owner term. Project and screen terms receive less.",
     )
     .for_engine("parakeet")
     .gated("parakeet"),

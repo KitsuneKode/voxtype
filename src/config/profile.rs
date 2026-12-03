@@ -13,7 +13,7 @@ pub struct VocabularyConfig {
     #[serde(default)]
     pub terms: Vec<String>,
 
-    /// JSON file containing an array of additional terms.
+    /// JSON array of strings or source-tiered terms (see docs/PROFILE-VOCABULARY.md).
     #[serde(default)]
     pub terms_file: Option<PathBuf>,
 }

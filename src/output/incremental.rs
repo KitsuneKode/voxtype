@@ -7,7 +7,8 @@
 //! - The modifier-release wait and the pre-output hook run before the first
 //!   piece ([`IncrementalOutput::begin`], which the daemon runs while the
 //!   command is still working), the post-output hook after the last
-//!   ([`IncrementalOutput::finish`]).
+//!   ([`IncrementalOutput::finish`]). If the first driver can commit through
+//!   the input method without sending Enter, the hooks wait for fallback.
 //! - `pre_type_delay_ms` applies to the first piece only; `append_text` and
 //!   `auto_submit` to the last piece only. To know which piece is last, the
 //!   newest piece is held until the next arrives or the stream ends.
@@ -23,7 +24,7 @@
 //! fails partway, what was typed stays typed and the rest goes to the
 //! clipboard, with a notification saying so.
 
-use super::{normalize_quotes, run_hook, Delivered, OutputOptions, TextOutput};
+use super::{normalize_quotes, Delivered, OutputOptions, TextOutput};
 use crate::error::OutputError;
 
 /// Where a piece sits in the delivery; decides which per-delivery extras
@@ -79,6 +80,7 @@ pub struct IncrementalOutput<'a> {
     trim: bool,
     skip_keystrokes: bool,
     begun: bool,
+    hooks: super::OutputHooks<'a>,
     method: Method,
     /// Nothing visible delivered or held yet (leading whitespace is dropped).
     at_start: bool,
@@ -98,12 +100,15 @@ pub struct IncrementalOutput<'a> {
 
 impl<'a> IncrementalOutput<'a> {
     pub fn new(chain_for: ChainFactory<'a>, options: OutputOptions<'a>, trim: bool) -> Self {
+        let hooks =
+            super::OutputHooks::new(options.pre_output_command, options.post_output_command);
         Self {
             chain_for,
             options,
             trim,
             skip_keystrokes: false,
             begun: false,
+            hooks,
             method: Method::Undecided,
             at_start: true,
             held_ws: String::new(),
@@ -147,11 +152,11 @@ impl<'a> IncrementalOutput<'a> {
                 self.skip_keystrokes = true;
             }
         }
-        drop(chain);
-        if let Some(cmd) = self.options.pre_output_command {
-            if let Err(e) = run_hook(cmd, "pre_output").await {
-                tracing::warn!("{}", e);
-            }
+        if chain
+            .first()
+            .is_none_or(|driver| driver.name() != "preedit")
+        {
+            self.hooks.begin().await;
         }
     }
 
@@ -193,11 +198,7 @@ impl<'a> IncrementalOutput<'a> {
             self.deliver(last, true).await;
         }
         let result = self.deliver_collected(private).await;
-        if let Some(cmd) = self.options.post_output_command {
-            if let Err(e) = run_hook(cmd, "post_output").await {
-                tracing::warn!("{}", e);
-            }
-        }
+        self.hooks.finish().await;
         result.map(|()| {
             let mut text = self.typed;
             text.push_str(&self.collected);
@@ -213,13 +214,7 @@ impl<'a> IncrementalOutput<'a> {
     /// Stop without delivering what is still held (cancel). The post-output
     /// hook still runs, so a compositor submap entered by `begin` is reset.
     pub async fn abort(self) {
-        if self.begun {
-            if let Some(cmd) = self.options.post_output_command {
-                if let Err(e) = run_hook(cmd, "post_output").await {
-                    tracing::warn!("{}", e);
-                }
-            }
-        }
+        self.hooks.finish().await;
     }
 
     async fn deliver(&mut self, text: String, last: bool) {
@@ -281,7 +276,8 @@ impl<'a> IncrementalOutput<'a> {
 
     /// One output call, with the focused window noted before and after it
     /// when the dictation's history is being collected.
-    async fn attempt(&self, out: &dyn TextOutput, text: &str) -> Result<(), OutputError> {
+    async fn attempt(&mut self, out: &dyn TextOutput, text: &str) -> Result<(), OutputError> {
+        self.hooks.before_driver(out).await;
         if let Some(context) = self.options.history_context {
             context.capture().await;
         }
@@ -332,6 +328,7 @@ impl<'a> IncrementalOutput<'a> {
             if !out.is_available().await {
                 continue;
             }
+            self.hooks.before_driver(out.as_ref()).await;
             match self.attempt_prefix(out.as_ref(), rest).await {
                 Ok(n) if n < rest.len() => rest = &rest[n..],
                 Ok(_) => {

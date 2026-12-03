@@ -3,10 +3,11 @@
 use crate::config::VocabularyConfig;
 use regex::Regex;
 use rphonetic::{DoubleMetaphone, Encoder};
-use serde_json::Value;
-use std::collections::HashSet;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::sync::LazyLock;
 
 /// Prepared profile vocabulary. Empty or invalid entries are ignored.
 pub struct Vocabulary {
@@ -14,8 +15,38 @@ pub struct Vocabulary {
     word_re: Regex,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum TermTier {
+    Screen,
+    Project,
+    Owner,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct VocabularyTerm {
+    pub text: String,
+    pub tier: TermTier,
+}
+
+impl From<String> for VocabularyTerm {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            tier: TermTier::Owner,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileTerm {
+    Legacy(String),
+    Tiered(VocabularyTerm),
+}
+
 struct Term {
-    display: String,
+    entry: VocabularyTerm,
     letters: String,
     words: usize,
     primary: String,
@@ -25,54 +56,57 @@ struct Term {
 impl Vocabulary {
     /// Load inline terms and an optional JSON terms file.
     pub fn load(config: &VocabularyConfig) -> Result<Self, VocabularyLoadError> {
-        let mut terms = config.terms.clone();
+        let mut terms: Vec<_> = config
+            .terms
+            .iter()
+            .cloned()
+            .map(VocabularyTerm::from)
+            .collect();
         if let Some(path) = &config.terms_file {
             let contents =
                 fs::read_to_string(path).map_err(|source| VocabularyLoadError::Read {
                     path: path.display().to_string(),
                     source,
                 })?;
-            let parsed: Value =
+            let parsed: Vec<FileTerm> =
                 serde_json::from_str(&contents).map_err(|source| VocabularyLoadError::Json {
                     path: path.display().to_string(),
                     source,
                 })?;
-            let values = parsed
-                .as_array()
-                .ok_or_else(|| VocabularyLoadError::Shape {
-                    path: path.display().to_string(),
-                })?;
-            for value in values {
-                let term = value.as_str().ok_or_else(|| VocabularyLoadError::Shape {
-                    path: path.display().to_string(),
-                })?;
-                terms.push(term.to_string());
-            }
+            terms.extend(parsed.into_iter().map(|term| match term {
+                FileTerm::Legacy(text) => text.into(),
+                FileTerm::Tiered(entry) => entry,
+            }));
         }
         Ok(Self::from_terms(terms))
     }
 
-    fn from_terms(terms: Vec<String>) -> Self {
+    fn from_terms(entries: Vec<VocabularyTerm>) -> Self {
         let encoder = DoubleMetaphone::default();
-        let mut seen = HashSet::new();
-        let terms = terms
-            .into_iter()
-            .filter_map(|display| {
-                let display = display.trim().to_string();
-                let letters = letters_only(&display);
-                if letters.is_empty() || !seen.insert(letters.clone()) {
-                    return None;
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut terms: Vec<Term> = Vec::new();
+        for mut entry in entries {
+            entry.text = entry.text.trim().to_string();
+            let letters = letters_only(&entry.text);
+            if letters.is_empty() {
+                continue;
+            }
+            let term = Term {
+                primary: encoder.encode(&letters),
+                alternate: encoder.encode_alternate(&letters),
+                words: entry.text.split_whitespace().count(),
+                entry,
+                letters,
+            };
+            if let Some(&i) = index.get(&term.letters) {
+                if term.entry.tier > terms[i].entry.tier {
+                    terms[i] = term;
                 }
-                let words = display.split_whitespace().count().max(1);
-                Some(Term {
-                    primary: encoder.encode(&letters),
-                    alternate: encoder.encode_alternate(&letters),
-                    display,
-                    letters,
-                    words,
-                })
-            })
-            .collect();
+            } else {
+                index.insert(term.letters.clone(), terms.len());
+                terms.push(term);
+            }
+        }
         Self {
             terms,
             word_re: Regex::new(r"[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)?")
@@ -82,7 +116,11 @@ impl Vocabulary {
 
     /// Canonical terms, in configured order, for backend-native biasing.
     pub fn terms(&self) -> impl Iterator<Item = &str> {
-        self.terms.iter().map(|term| term.display.as_str())
+        self.entries().map(|term| term.text.as_str())
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &VocabularyTerm> {
+        self.terms.iter().map(|term| &term.entry)
     }
 
     /// Correct unambiguous phonetic near-matches while preserving punctuation.
@@ -91,12 +129,17 @@ impl Vocabulary {
             return text.to_string();
         }
         let tokens: Vec<_> = self.word_re.find_iter(text).collect();
+        let common: Vec<bool> = tokens.iter().map(|t| common_word(t.as_str())).collect();
         let encoder = DoubleMetaphone::default();
         let mut edits = Vec::new();
 
         for start in 0..tokens.len() {
             let mut matches = Vec::new();
-            for term in &self.terms {
+            for term in self
+                .terms
+                .iter()
+                .filter(|t| t.entry.tier != TermTier::Screen)
+            {
                 let min_words = term.words.saturating_sub(1).max(1);
                 let max_words = term.words + 1;
                 for count in min_words..=max_words {
@@ -105,7 +148,9 @@ impl Vocabulary {
                     };
                     let first = tokens[start];
                     let candidate = &text[first.start()..last.end()];
-                    if protected(text, first.start(), last.end()) {
+                    if common[start..start + count].iter().all(|&word| word)
+                        || protected(text, first.start(), last.end())
+                    {
                         continue;
                     }
                     if candidate
@@ -116,10 +161,10 @@ impl Vocabulary {
                     }
                     let letters = letters_only(candidate);
                     if letters.eq_ignore_ascii_case(&term.letters) {
-                        matches.push((first.start(), last.end(), &term.display));
+                        matches.push((first.start(), last.end(), &term.entry.text));
                         continue;
                     }
-                    if term.letters.len() <= 5 || common_word(&letters) {
+                    if term.letters.len() <= 5 {
                         continue;
                     }
                     let distance = strsim::levenshtein(&letters, &term.letters);
@@ -134,7 +179,7 @@ impl Vocabulary {
                     let primary = encoder.encode(&letters);
                     let alternate = encoder.encode_alternate(&letters);
                     if phonetic_match(&primary, &alternate, term) {
-                        matches.push((first.start(), last.end(), &term.display));
+                        matches.push((first.start(), last.end(), &term.entry.text));
                     }
                 }
             }
@@ -188,15 +233,15 @@ fn phonetic_match(primary: &str, alternate: &str, term: &Term) -> bool {
         .any(|key| key == &term.primary || key == &term.alternate)
 }
 
-// These are the ordinary words from the issue's pinned trap corpus. The
-// strict phonetic + edit-distance gate remains the primary false-positive
-// guard; this list protects known collisions without claiming a language-wide
-// dictionary.
-fn common_word(word: &str) -> bool {
-    matches!(
-        word,
-        "wild" | "monarchy" | "hyperlink" | "pipe" | "tail" | "way" | "bar"
-    )
+pub(crate) fn common_word(word: &str) -> bool {
+    static COMMON: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        include_str!("common_english.txt")
+            .split_whitespace()
+            .collect()
+    });
+    // Normalize contractions for the tokenizer and the post-decode word regex.
+    let key = letters_only(word);
+    !key.is_empty() && COMMON.contains(key.as_str())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,19 +253,22 @@ pub enum VocabularyLoadError {
         path: String,
         source: serde_json::Error,
     },
-    #[error("vocabulary file '{path}' must contain a JSON array of strings")]
-    Shape { path: String },
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Vocabulary;
+    use super::{TermTier, Vocabulary, VocabularyTerm};
     use crate::config::{TextConfig, VocabularyConfig};
     use crate::text::TextProcessor;
     use std::collections::HashMap;
 
     fn vocabulary(terms: &[&str]) -> Vocabulary {
-        Vocabulary::from_terms(terms.iter().map(|term| (*term).to_string()).collect())
+        Vocabulary::from_terms(
+            terms
+                .iter()
+                .map(|term| VocabularyTerm::from((*term).to_string()))
+                .collect(),
+        )
     }
 
     #[test]
@@ -228,7 +276,7 @@ mod tests {
         let vocabulary = vocabulary(&["Hyprland", "PipeWire", "Voxtype", "Shae Wilde"]);
         assert_eq!(
             vocabulary.correct("Hyper land uses pipe wire and VoxType by Shay Wilde."),
-            "Hyprland uses PipeWire and Voxtype by Shae Wilde."
+            "Hyprland uses pipe wire and Voxtype by Shae Wilde."
         );
     }
 
@@ -273,6 +321,49 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_phrases_and_screen_only_names_have_no_text_fallback() {
+        let profile = Vocabulary::from_terms(vec![
+            "HiveMind".to_string().into(),
+            "RedHat".to_string().into(),
+            "TypeScript".to_string().into(),
+            VocabularyTerm {
+                text: "Hyprland".into(),
+                tier: TermTier::Screen,
+            },
+        ]);
+        let text = "The bees have a hive mind. Put on a red hat, then type script on hyper land.";
+        assert_eq!(profile.correct(text), text);
+    }
+
+    #[test]
+    fn mixed_files_default_legacy_strings_to_owner_and_keep_the_strongest_duplicate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("terms.json");
+        std::fs::write(
+            &path,
+            r#"["Voxtype", {"text":"hivemind","tier":"screen"},
+            {"text":"HiveMind","tier":"project"}, {"text":"Kitsune","tier":"screen"}]"#,
+        )
+        .unwrap();
+        let vocabulary = Vocabulary::load(&VocabularyConfig {
+            terms: vec![],
+            terms_file: Some(path),
+        })
+        .unwrap();
+        assert_eq!(
+            vocabulary
+                .entries()
+                .map(|term| (term.text.as_str(), term.tier))
+                .collect::<Vec<_>>(),
+            [
+                ("Voxtype", TermTier::Owner),
+                ("HiveMind", TermTier::Project),
+                ("Kitsune", TermTier::Screen)
+            ]
+        );
+    }
+
+    #[test]
     fn loads_and_merges_a_json_terms_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("terms.json");
@@ -285,7 +376,7 @@ mod tests {
 
         assert_eq!(
             vocabulary.correct("Vox tipe uses pipe wire and tail scale"),
-            "Voxtype uses PipeWire and Tailscale"
+            "Voxtype uses pipe wire and tail scale"
         );
     }
 }

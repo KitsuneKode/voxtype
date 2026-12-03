@@ -164,8 +164,8 @@ pub struct ParakeetConfig {
     /// them: a span of one to four words that looks or sounds like a term
     /// is replaced by it when the model, scoring both over that span's
     /// audio, finds the term about as likely (within `vocabulary_boost`
-    /// nats per piece of the term). Re-read when the file changes. Streaming
-    /// (cache-aware) models only. Unset (default): no rescoring.
+    /// nats total for an owner term). Re-read when the file changes. Streaming
+    /// (cache-aware) models only. Profile terms can also enable rescoring.
     #[serde(default)]
     pub vocabulary_file: Option<std::path::PathBuf>,
 
@@ -175,8 +175,8 @@ pub struct ParakeetConfig {
     #[serde(default)]
     pub corrections_file: Option<std::path::PathBuf>,
 
-    /// Bonus in nats per SentencePiece piece of a vocabulary term when it
-    /// competes with what was heard. Higher accepts more replacements.
+    /// Maximum bonus in nats per owner term when it competes with what was
+    /// heard. Project and screen terms receive a fraction of this bonus.
     /// Default: 2.5.
     #[serde(default = "default_vocabulary_boost")]
     pub vocabulary_boost: f32,
