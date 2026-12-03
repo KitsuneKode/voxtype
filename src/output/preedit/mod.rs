@@ -492,10 +492,14 @@ impl Driver {
 
     /// When the Wayland thread must wake for [`tick`](Self::tick).
     pub fn wake_deadline(&self) -> Option<Instant> {
-        [self.linger_until, self.next_ask]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.linger_until,
+            self.next_ask,
+            self.ime.as_ref().and_then(Ime::deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// When the binding kept after a take must be released.
@@ -508,6 +512,14 @@ impl Driver {
         if self.linger_until.is_some_and(|t| now >= t) {
             self.release(sink);
             self.publish();
+        }
+        if let Some(ime) = self.ime.as_mut() {
+            ime.at(now);
+            let requests = ime.tick();
+            if !requests.is_empty() {
+                sink.send(requests);
+                self.publish();
+            }
         }
         match self.ime.as_ref().filter(|ime| ime.active()) {
             Some(ime) => {
@@ -541,6 +553,9 @@ impl Driver {
     }
 
     pub fn command(&mut self, cmd: Cmd, sink: &mut dyn Sink) -> Ack {
+        if let Some(ime) = self.ime.as_mut() {
+            ime.at(Instant::now());
+        }
         let ack = match cmd {
             Cmd::Begin(mut start) => {
                 self.preview = start.preview.take();
@@ -557,6 +572,7 @@ impl Driver {
                         self.release(sink);
                         if sink.bind() {
                             let mut ime = Ime::new();
+                            ime.at(Instant::now());
                             ime.begin_take(start.target.clone());
                             self.ime = Some(ime);
                         }
@@ -570,7 +586,7 @@ impl Driver {
             }
             Cmd::Set(text) => {
                 if let Some(ime) = self.ime.as_mut() {
-                    sink.send(ime.set(&text));
+                    sink.send(ime.set_at(&text));
                 }
                 Ack::None
             }
@@ -599,6 +615,7 @@ impl Driver {
                     Some(ime)
                         if (ime.active() || ime.lost_pending()) && self.linger_until.is_none() =>
                     {
+                        ime.end_take();
                         sink.send(ime.clear());
                         self.linger_until = Some(Instant::now() + LINGER);
                     }
@@ -612,6 +629,7 @@ impl Driver {
                     // A field kept the cancelled take's live words: remove
                     // them when it comes back, within LINGER.
                     Some(ime) if ime.lost_pending() => {
+                        ime.end_take();
                         sink.send(ime.clear());
                         self.linger_until = Some(Instant::now() + LINGER);
                     }
@@ -640,6 +658,7 @@ impl Driver {
             }
             other => tracing::debug!(event = ?other, "Input method event"),
         }
+        ime.at(Instant::now());
         let unavailable = event == Event::Unavailable;
         if event == Event::Done && ime.activating() {
             let owner = (self.place)();
@@ -1787,5 +1806,92 @@ mod tests {
         fake.unfocus();
         fake.focus_in("0xa");
         assert!(!fake.handle.settle(Duration::from_millis(20)).await);
+    }
+
+    impl Fake {
+        /// The Wayland thread waking at `later` past now.
+        fn tick_in(&self, later: Duration) {
+            let mut guard = self.driver.lock().unwrap();
+            let (driver, sink) = &mut *guard;
+            driver.tick(Instant::now() + later, sink);
+        }
+    }
+
+    /// Problem 2 at the driver (2026-12-03 20:17:43): the field came back
+    /// owing what it kept and never answers. The thread wakes for the probe's
+    /// deadline, the words show again, the pill gives them back to the field,
+    /// and a delivery no longer waits for the answer.
+    #[tokio::test]
+    async fn a_field_that_never_answers_gets_the_words_back_and_the_delivery_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new(true, true);
+        fake.driver
+            .lock()
+            .unwrap()
+            .0
+            .publish_to(dir.path().to_path_buf());
+        let words = || -> String {
+            let raw = std::fs::read_to_string(dir.path().join("take_live.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            v["words"].as_str().unwrap().to_string()
+        };
+        fake.begin_for("0xa");
+        fake.settle().await;
+        *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+        fake.event(Event::Activate);
+        field_says(&fake, "");
+        fake.handle.set("hello there");
+        fake.settle().await;
+        fake.unfocus();
+        fake.focus_in("0xa");
+        assert!(fake
+            .log()
+            .iter()
+            .any(|l| l == &format!("preedit:{}", state::PROBE)));
+        assert_eq!(words(), "pill");
+        let deadline = fake
+            .driver
+            .lock()
+            .unwrap()
+            .0
+            .wake_deadline()
+            .expect("a wake");
+        assert!(deadline <= Instant::now() + state::PROBE_WAIT);
+        fake.tick_in(state::PROBE_WAIT);
+        assert!(fake.log().iter().any(|l| l == "preedit:hello there"));
+        assert_eq!(words(), "field");
+        let started = Instant::now();
+        assert!(fake.handle.settle(SETTLE).await);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(fake.handle.wait_ready(Duration::from_millis(100)).await);
+    }
+
+    /// Problem 3 at the driver: once the take's text went in (here by a
+    /// paste) the binding lingers, and a field coming back to it is never
+    /// shown the probe, which would sit after the pasted text.
+    #[tokio::test]
+    async fn a_lingering_binding_never_shows_the_probe() {
+        let fake = Fake::new(true, true);
+        fake.begin_for("0xa");
+        fake.settle().await;
+        *fake.owner.lock().unwrap() = Owner::Window("0xa".into());
+        fake.event(Event::Activate);
+        field_says(&fake, "");
+        fake.handle.set("hello there");
+        fake.settle().await;
+        fake.unfocus();
+        fake.focus_in("0xa");
+        fake.tick_in(state::PROBE_WAIT);
+        fake.handle.clear_now().await;
+        fake.handle.end();
+        fake.settle().await;
+        fake.log();
+        fake.unfocus();
+        fake.focus_in("panel");
+        fake.unfocus();
+        fake.focus_in("0xa");
+        fake.tick_in(Duration::from_secs(5));
+        let log = fake.log();
+        assert!(!log.iter().any(|l| l.contains(state::PROBE)), "{log:?}");
     }
 }
