@@ -765,7 +765,9 @@ impl FakeHyprland {
                 let n = stream.read(&mut buffer).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buffer[..n]).to_string();
                 let reply = if request == "j/activewindow" {
-                    format!(r#"{{"address":"{}"}}"#, current.lock().unwrap())
+                    let address = current.lock().unwrap().clone();
+                    let pid = u64::from_str_radix(&address[2..], 16).unwrap();
+                    format!(r#"{{"address":"{address}","pid":{pid},"class":"test"}}"#)
                 } else if request == "j/clients" {
                     let clients: Vec<_> = windows
                         .iter()

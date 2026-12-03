@@ -143,6 +143,16 @@ pub(crate) async fn focused_identity() -> Option<(String, Option<u64>)> {
 
 async fn query_window() -> Option<(Compositor, String)> {
     let compositor = detect_compositor()?;
+    // Hyprland's socket answers in well under a millisecond; `hyprctl` is a
+    // process start (several ms) on every check a driver makes before it
+    // types or pastes. The process stays the fallback.
+    if compositor == Compositor::Hyprland {
+        if let Ok(Some(json)) =
+            tokio::task::spawn_blocking(super::hypr_ipc::active_window_json).await
+        {
+            return Some((compositor, json));
+        }
+    }
     let (program, args): (&str, &[&str]) = match compositor {
         Compositor::Hyprland => ("hyprctl", &["activewindow", "-j"]),
         Compositor::Sway => ("swaymsg", &["-t", "get_tree"]),

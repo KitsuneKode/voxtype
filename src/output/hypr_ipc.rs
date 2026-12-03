@@ -43,6 +43,12 @@ pub fn valid_address(address: &str) -> bool {
         && address != "0x0"
 }
 
+/// `j/activewindow` as Hyprland prints it (what `hyprctl activewindow -j`
+/// prints, without starting a process); `None` when it could not be asked.
+pub(crate) fn active_window_json() -> Option<String> {
+    request("j/activewindow")
+}
+
 /// The focused window's address: `Some(None)` when no window has focus,
 /// `None` when Hyprland could not be asked.
 pub fn active_window() -> Option<Option<String>> {
