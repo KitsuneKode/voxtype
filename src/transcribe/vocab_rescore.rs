@@ -31,9 +31,9 @@ const COMMON_PHRASE_MARGIN: f32 = 1.5;
 /// plausible ones reach the model.
 const MAX_TERMS: usize = 128;
 /// A recording profile's terms have their own budget on top, so a long
-/// profile list (a terminal's command and file names) can never push the
-/// owner's learned corrections out.
-const MAX_PROFILE_TERMS: usize = 64;
+/// profile list (a terminal's command and file names, or the Do key's
+/// command vocabulary) can never push the owner's learned corrections out.
+const MAX_PROFILE_TERMS: usize = 128;
 const WORD_MARK: char = '\u{2581}';
 /// One-word spans never rescored unless a corrections row names them: with
 /// "Theo" in the vocabulary, every "the" would otherwise be a candidate.
@@ -489,16 +489,18 @@ pub fn rescore(
                         return (raw_margin >= COMMON_PHRASE_MARGIN).then_some((term, raw_margin));
                     }
                     // Plain TitleCase gets no bonus for a casing-only edit.
+                    let alias_match = term.aliases.iter().any(|a| a == &candidate_span.key);
                     let term_boost =
                         if heard.eq_ignore_ascii_case(&term.text) && is_titlecase(&term.text) {
                             0.0
                         } else {
-                            boost
+                            let base = boost
                                 * match term.tier {
                                     TermTier::Owner => 1.0,
                                     TermTier::Project => 0.6,
                                     TermTier::Screen => 0.35,
-                                }
+                                };
+                            if alias_match { base * 1.5 } else { base }
                         };
                     let margin = raw_margin + term_boost;
                     (margin >= 0.0).then_some((term, margin))
@@ -828,7 +830,7 @@ mod tests {
 
     #[test]
     fn a_long_profile_list_never_pushes_out_the_owners_corrections() {
-        let profile: Vec<VocabularyTerm> = (0..80).map(|i| format!("command{i}").into()).collect();
+        let profile: Vec<VocabularyTerm> = (0..160).map(|i| format!("command{i}").into()).collect();
         let vocab: String = (0..68).map(|i| format!("Name{i}\n")).collect();
         let corrections: String = (0..43)
             .map(|i| format!("heard{i}\tMeant{i}\tu\t1\n"))
@@ -845,6 +847,17 @@ mod tests {
             43,
             "every learned correction is kept"
         );
+    }
+
+    #[test]
+    fn explicit_alias_gets_stronger_boost_without_affecting_common_phrases() {
+        let terms = parse_terms("", "hyperland\tHyprland\tuser\t3\n", &[]);
+        let mut fake = Fake::new(&[("Hyperland", -2.0), ("Hyprland", -5.2)]);
+        let tokens = fake.decode("Hyperland", &["Hyprland"]);
+        // Raw margin is -3.2; base boost 2.5 alone would miss, 1.5x alias boost (3.75) wins.
+        let got = rescore(&tokens, 1, &terms, 2.5, &fake);
+        assert!(got.is_some());
+        assert_eq!(fake.text(&got.unwrap().0), "Hyprland");
     }
 
     #[test]

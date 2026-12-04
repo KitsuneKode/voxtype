@@ -37,12 +37,22 @@ impl ParakeetUnifiedModel {
         exec_config: ExecutionConfig,
         config: UnifiedModelConfig,
     ) -> Result<Self> {
+        let decoder_exec = exec_config.clone();
+        Self::from_pretrained_with_decoder(model_dir, exec_config, decoder_exec, config)
+    }
+
+    pub fn from_pretrained_with_decoder<P: AsRef<Path>>(
+        model_dir: P,
+        encoder_exec: ExecutionConfig,
+        decoder_exec: ExecutionConfig,
+        config: UnifiedModelConfig,
+    ) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         let encoder_path = Self::find_encoder(model_dir)?;
         let decoder_joint_path = Self::find_decoder_joint(model_dir)?;
 
-        let encoder = exec_config.commit_session_from_file(&encoder_path)?;
-        let decoder_joint = exec_config.commit_session_from_file(&decoder_joint_path)?;
+        let encoder = encoder_exec.commit_session_from_file(&encoder_path)?;
+        let decoder_joint = decoder_exec.commit_session_from_file(&decoder_joint_path)?;
 
         Ok(Self {
             encoder,

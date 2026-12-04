@@ -17,9 +17,10 @@ const SAMPLE_RATE: usize = 16_000;
 const FRAME: usize = SAMPLE_RATE / 100;
 /// The audio just before the stop that decides whether speech is running.
 const LOOKBACK_FRAMES: usize = 10;
-/// Loud frames out of the lookback that mean speech: 60 ms of the last
-/// 100 ms. A key's click is one or two frames, not six.
-const SPEAKING_FRAMES: usize = 6;
+/// Loud frames out of the lookback that mean speech: 40 ms of the last
+/// 100 ms. Catches short trailing syllables and plosive releases while still
+/// rejecting a 10–20 ms key click.
+const SPEAKING_FRAMES: usize = 4;
 /// How long a take that is already silent keeps listening.
 pub const GUARD: Duration = Duration::from_millis(70);
 /// The run of silence that ends a tail started on speech.
@@ -270,6 +271,14 @@ mod tests {
         let before = cat(&[room(1000), speech(20), room(80)]);
         let d = TailDecider::new(&before, Duration::from_millis(1000), &vad());
         assert!(!d.speaking());
+    }
+
+    #[test]
+    fn a_short_trailing_syllable_keeps_the_tail_open() {
+        let before = cat(&[room(1000), speech(40), room(60)]);
+        let d = TailDecider::new(&before, Duration::from_millis(400), &vad());
+        assert!(d.speaking());
+        assert_eq!(d.budget(), Duration::from_millis(400));
     }
 
     #[test]

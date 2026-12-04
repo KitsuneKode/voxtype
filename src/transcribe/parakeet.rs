@@ -420,6 +420,27 @@ pub(super) fn with_graph_cache(config: ExecutionConfig) -> ExecutionConfig {
         .with_graph_cache_dir(parakeet_graph_cache_dir())
 }
 
+pub(super) fn apply_cuda_memory_limit(
+    config: ExecutionConfig,
+    limit_mb: Option<usize>,
+) -> ExecutionConfig {
+    #[cfg(feature = "parakeet-cuda")]
+    {
+        if let Some(mb) = limit_mb {
+            let mut opts = config.cuda_options.clone();
+            opts.memory_limit_bytes = Some(mb.saturating_mul(1024 * 1024));
+            return config.with_cuda_options(opts);
+        }
+    }
+    #[cfg(not(feature = "parakeet-cuda"))]
+    let _ = limit_mb;
+    config
+}
+
+pub(super) fn decoder_cpu_execution_config() -> ExecutionConfig {
+    with_graph_cache(no_spin(ExecutionConfig::new().with_intra_threads(2)))
+}
+
 /// Build the ONNX Runtime session config: the execution provider the
 /// features select, with `threads` intra-op threads when it is set. Unset
 /// keeps parakeet-rs's default of 4.

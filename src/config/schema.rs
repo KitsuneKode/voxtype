@@ -2588,6 +2588,28 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     .for_engine("parakeet")
     .gated("parakeet"),
     spec(
+        "parakeet.decoder_on_cpu",
+        "parakeet",
+        "decoder_on_cpu",
+        KeyType::Bool,
+        "Advanced",
+        "Decoder on CPU",
+        "Keep the 35 MB step-by-step decoder_joint on CPU while the Conformer encoder runs on GPU.",
+    )
+    .for_engine("parakeet")
+    .gated("parakeet"),
+    spec(
+        "parakeet.cuda_memory_limit_mb",
+        "parakeet",
+        "cuda_memory_limit_mb",
+        KeyType::Int { min: 256, max: 65536 },
+        "Advanced",
+        "CUDA memory limit (MiB)",
+        "Optional hard limit for ONNX Runtime's CUDA arena in MiB.",
+    )
+    .for_engine("parakeet")
+    .gated("parakeet"),
+    spec(
         "parakeet.idle_unload_secs",
         "parakeet",
         "idle_unload_secs",
@@ -4021,6 +4043,8 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
             None => Json::Null,
         },
         "parakeet.vocabulary_boost" => json!(pk().vocabulary_boost),
+        "parakeet.decoder_on_cpu" => json!(pk().decoder_on_cpu),
+        "parakeet.cuda_memory_limit_mb" => pk().cuda_memory_limit_mb.map_or(Json::Null, |n| json!(n)),
         "parakeet.idle_unload_secs" => json!(pk().idle_unload_secs),
         "parakeet.cpu.threads" => pk().cpu.threads.map_or(Json::Null, |n| json!(n)),
         "parakeet.cpu.streaming_chunk_secs" => {

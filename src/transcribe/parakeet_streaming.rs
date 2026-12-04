@@ -124,6 +124,7 @@ impl ParakeetStreamingTranscriber {
             None
         } else {
             build_execution_config(None)
+                .map(|c| super::parakeet::apply_cuda_memory_limit(c, config.cuda_memory_limit_mb))
         };
         let on_cpu = gpu.is_none();
         let final_exec = gpu.unwrap_or_else(|| {
@@ -138,15 +139,27 @@ impl ParakeetStreamingTranscriber {
             ))
         });
         let backend = super::parakeet::execution_label(&final_exec);
-        let handle = ParakeetUnifiedHandle::load(&model_path, Some(final_exec)).map_err(|e| {
-            TranscribeError::InitFailed(format!(
-                "Parakeet streaming (ParakeetUnified) init failed: {}\n\n\
-                Streaming requires a TDT v3 model directory containing tokenizer.model.\n\
-                If you're using a TDT v2 directory, switch to TDT v3 or set\n\
-                [parakeet] streaming = false to use the batch pipeline.",
-                e
-            ))
-        })?;
+        let decoder_exec = if !on_cpu && config.decoder_on_cpu {
+            tracing::info!("Parakeet decoder_joint on CPU (2 threads); encoder on {}", backend);
+            Some(super::parakeet::decoder_cpu_execution_config())
+        } else {
+            None
+        };
+        let handle =
+            ParakeetUnifiedHandle::load_with_decoder(&model_path, Some(final_exec), decoder_exec)
+                .map_err(|e| {
+                    TranscribeError::InitFailed(format!(
+                        "Parakeet streaming (ParakeetUnified) init failed: {}\n\n\
+                        Streaming requires a TDT v3 model directory containing tokenizer.model.\n\
+                        If you're using a TDT v2 directory, switch to TDT v3 or set\n\
+                        [parakeet] streaming = false to use the batch pipeline.",
+                        e
+                    ))
+                })?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
 
         // On the CPU the preview uses a lighter streaming profile
         // (`[parakeet.cpu] streaming_*`): less left context, so each chunk

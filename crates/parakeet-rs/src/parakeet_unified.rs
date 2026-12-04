@@ -148,6 +148,16 @@ impl ParakeetUnifiedHandle {
         path: P,
         exec_config: Option<ExecutionConfig>,
     ) -> Result<Self> {
+        let exec = exec_config.unwrap_or_default();
+        let dec = exec.clone();
+        Self::load_with_decoder(path, Some(exec), Some(dec))
+    }
+
+    pub fn load_with_decoder<P: AsRef<Path>>(
+        path: P,
+        encoder_exec: Option<ExecutionConfig>,
+        decoder_exec: Option<ExecutionConfig>,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let vocab = SentencePieceVocab::from_file(path.join("tokenizer.model"))?;
         let blank_id = vocab.size();
@@ -160,9 +170,12 @@ impl ParakeetUnifiedHandle {
             subsampling_factor: SUBSAMPLING_FACTOR,
         };
 
-        let model = ParakeetUnifiedModel::from_pretrained(
+        let enc = encoder_exec.unwrap_or_default();
+        let dec = decoder_exec.unwrap_or_else(|| enc.clone());
+        let model = ParakeetUnifiedModel::from_pretrained_with_decoder(
             path,
-            exec_config.unwrap_or_default(),
+            enc,
+            dec,
             model_config,
         )?;
 

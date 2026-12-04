@@ -635,7 +635,7 @@ impl PostProcessor {
         Ok(if self.trim {
             answer.trim().to_string()
         } else {
-            answer.trim_end_matches('\n').to_string()
+            answer.trim_end_matches(['\r', '\n']).to_string()
         })
     }
 
@@ -684,7 +684,7 @@ impl PostProcessor {
             Ok(processed.trim().to_string())
         } else {
             // Only strip trailing newlines (artifact of shell output), preserve other whitespace
-            Ok(processed.trim_end_matches('\n').to_string())
+            Ok(processed.trim_end_matches(['\r', '\n']).to_string())
         }
     }
 }

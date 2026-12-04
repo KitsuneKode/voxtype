@@ -203,9 +203,21 @@ pub struct ParakeetConfig {
 
     /// Maximum bonus in nats per owner term when it competes with what was
     /// heard. Project and screen terms receive a fraction of this bonus.
-    /// Default: 2.5.
+    /// Default: 6.5.
     #[serde(default = "default_vocabulary_boost")]
     pub vocabulary_boost: f32,
+
+    /// Run the tiny step-by-step `decoder_joint` LSTM on CPU while keeping the
+    /// heavy Conformer encoder on GPU (streaming/unified models). Avoids a
+    /// second CUDA ORT session/arena and per-token PCIe round-trips with zero
+    /// accuracy impact. Default: true.
+    #[serde(default = "default_decoder_on_cpu")]
+    pub decoder_on_cpu: bool,
+
+    /// Optional hard limit (in MiB) for ONNX Runtime's CUDA memory arena.
+    /// Unset lets the arena grow as needed (`SameAsRequested`).
+    #[serde(default)]
+    pub cuda_memory_limit_mb: Option<usize>,
 
     /// Settings that apply only when the model runs on the CPU (no GPU
     /// execution provider). The final transcript comes from the same model
@@ -301,9 +313,12 @@ fn default_streaming_max_pause_secs() -> f32 {
     2.5
 }
 
-/// Hex's value.
 fn default_vocabulary_boost() -> f32 {
-    2.5
+    6.5
+}
+
+fn default_decoder_on_cpu() -> bool {
+    true
 }
 
 fn default_pad_secs() -> f32 {
@@ -332,6 +347,8 @@ impl Default for ParakeetConfig {
             vocabulary_file: None,
             corrections_file: None,
             vocabulary_boost: default_vocabulary_boost(),
+            decoder_on_cpu: default_decoder_on_cpu(),
+            cuda_memory_limit_mb: None,
             final_pass_segment_secs: default_final_pass_segment_secs(),
             final_pass_pause_secs: default_final_pass_pause_secs(),
             final_pass_min_clause_secs: default_final_pass_min_clause_secs(),

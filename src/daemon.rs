@@ -3446,6 +3446,7 @@ impl Daemon {
                 self.preloaded_on_cpu = pending.on_cpu;
                 self.publish_engine_backend();
                 self.touch_transcriber_used();
+                release_freed_memory();
                 if state.is_streaming() {
                     self.active_transcriber = Some(t.clone());
                     // The take started while the model loaded: its final
@@ -9416,6 +9417,7 @@ impl Daemon {
         variant_mismatch_notified: bool,
     ) {
         let Err(e) = self.preload_transcriber(model_manager) else {
+            release_freed_memory();
             tracing::info!("Model loaded, ready for voice input");
             return;
         };
