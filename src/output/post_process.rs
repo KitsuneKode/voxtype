@@ -46,6 +46,9 @@ use tokio::time::timeout;
 #[derive(Clone)]
 pub struct PostProcessor {
     take_id: Option<String>,
+    /// Whether the user acted between the last take and this one, for
+    /// `VOXTYPE_USER_ACTED_SINCE_LAST_TAKE`; `None` when unknown.
+    user_acted: Option<bool>,
     command: String,
     timeout: Duration,
     trim: bool,
@@ -198,6 +201,9 @@ impl Origin {
     }
 }
 
+/// Whether the user acted since the last take: `1`, `0`, or unset.
+pub const USER_ACTED_ENV: &str = "VOXTYPE_USER_ACTED_SINCE_LAST_TAKE";
+
 const USED_AS_IS: &str = "The text was used as transcribed, without cleanup.";
 
 impl PostProcessor {
@@ -205,6 +211,7 @@ impl PostProcessor {
     pub fn new(config: &PostProcessConfig) -> Self {
         Self {
             take_id: None,
+            user_acted: None,
             command: config.command.clone(),
             timeout: Duration::from_millis(config.timeout_ms),
             trim: config.trim,
@@ -246,6 +253,15 @@ impl PostProcessor {
         let mut processor = self.clone();
         processor.take_id = Some(id.to_owned());
         processor
+    }
+
+    /// Tell the command whether the user typed, clicked or moved the
+    /// pointer since the last take (`VOXTYPE_USER_ACTED_SINCE_LAST_TAKE`:
+    /// `1` or `0`, unset when unknown). A cleanup that joins a take onto
+    /// the one before should not when the cursor may have moved.
+    pub fn with_user_acted(mut self, acted: Option<bool>) -> Self {
+        self.user_acted = acted;
+        self
     }
 
     pub fn for_profile(mut self, name: &str) -> Self {
@@ -536,6 +552,10 @@ impl PostProcessor {
         cmd.env_remove("VOXTYPE_STREAM_OUTPUT");
         if let Some(ctx) = context {
             cmd.env("VOXTYPE_CONTEXT", ctx);
+        }
+        cmd.env_remove(USER_ACTED_ENV);
+        if let Some(acted) = self.user_acted {
+            cmd.env(USER_ACTED_ENV, if acted { "1" } else { "0" });
         }
         cmd
     }
@@ -1401,6 +1421,23 @@ mod tests {
         let processor = PostProcessor::new(&config);
         let result = processor.process_with_context("current text", None).await;
         assert_eq!(result, "context:unset stdin:current text");
+    }
+
+    #[tokio::test]
+    async fn whether_the_user_acted_since_the_last_take_reaches_the_command() {
+        let config = make_config(
+            "echo \"acted:${VOXTYPE_USER_ACTED_SINCE_LAST_TAKE:-unset}\"",
+            5000,
+        );
+        let processor = PostProcessor::new(&config);
+        for (acted, said) in [(Some(true), "1"), (Some(false), "0"), (None, "unset")] {
+            let result = processor
+                .clone()
+                .with_user_acted(acted)
+                .process_with_context("text", None)
+                .await;
+            assert_eq!(result, format!("acted:{said}"));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

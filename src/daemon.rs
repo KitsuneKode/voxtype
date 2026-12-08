@@ -2042,6 +2042,11 @@ pub struct Daemon {
     osd_limit_reached: bool,
     osd_session_started_at_ms: u64,
     osd_session_suppressed: std::sync::atomic::AtomicBool,
+    /// Whether the user typed, clicked or moved the pointer between the
+    /// last delivered take and this one (see [`crate::idle_watch`]).
+    idle_watch: crate::idle_watch::IdleWatch,
+    /// The idle watch's answer for the take in flight, read at its start.
+    user_acted_since_last_take: Option<bool>,
     /// When the daemon last went idle after being busy, as a trigger stamp
     /// (nanoseconds since the epoch; 0 while it has been idle since
     /// startup). A start request issued before this was issued while the
@@ -2378,6 +2383,8 @@ impl Daemon {
             osd_limit_reached: false,
             osd_session_started_at_ms: 0,
             osd_session_suppressed: std::sync::atomic::AtomicBool::new(false),
+            idle_watch: crate::idle_watch::IdleWatch::disabled(),
+            user_acted_since_last_take: None,
             idle_since: std::sync::atomic::AtomicU64::new(0),
             last_state_idle: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             meeting_running: Arc::default(),
@@ -2891,6 +2898,14 @@ impl Daemon {
         };
         self.eager_decoded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.history_begin(state);
+        self.user_acted_since_last_take = match state {
+            State::Recording { started_at, .. }
+            | State::EagerRecording { started_at, .. }
+            | State::Streaming { started_at, .. } => {
+                self.idle_watch.user_acted_since_last_take(*started_at)
+            }
+            _ => None,
+        };
         self.osd_limit_reached = false;
         self.osd_outcome_sent
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2913,6 +2928,7 @@ impl Daemon {
                 max_duration_secs: u64::from(self.config.audio.max_duration_secs),
                 engine,
                 model,
+                user_acted_since_last_take: self.user_acted_since_last_take,
             },
         );
     }
@@ -2987,6 +3003,10 @@ impl Daemon {
                 | OutcomeKind::Failed
                 | OutcomeKind::Recovered => Outcome::OutputFailed,
             };
+            // The take's text went in: the next take may continue it.
+            if decided == Outcome::Delivered {
+                self.idle_watch.arm();
+            }
             self.history_note(|p| p.outcome(decided, None));
         }
         self.finish_take_outcome(crate::take_counts::Outcome::from_osd(outcome), chars);
@@ -8705,10 +8725,13 @@ impl Daemon {
                         preedit.set(&processed_text);
                     }
 
-                    let scoped_processor = self
-                        .take
-                        .as_ref()
-                        .and_then(|take| processor.map(|p| p.for_take(&take.id)));
+                    let scoped_processor = processor.map(|p| {
+                        match self.take.as_ref() {
+                            Some(take) => p.for_take(&take.id),
+                            None => p.clone(),
+                        }
+                        .with_user_acted(self.user_acted_since_last_take)
+                    });
                     let processor = scoped_processor.as_ref().or(processor);
                     // `[output.post_process] streaming = true` types the
                     // cleanup as it streams, but never for a Shuush take:
@@ -9595,6 +9618,12 @@ impl Daemon {
         // crashed daemon's leftover lockfile is recovered as stale on the
         // next start.
         let _instance_lock = acquire_instance_lock(&Config::runtime_dir())?;
+
+        // Daemon tests run without a compositor of their own and must not
+        // reach the desktop's.
+        if !cfg!(test) {
+            self.idle_watch = crate::idle_watch::IdleWatch::start();
+        }
 
         // Engine-vs-binary mismatch check at startup so users see a desktop
         // notification before the first transcription attempt would fail.
@@ -12373,6 +12402,47 @@ while True:
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("history entries never appeared");
+    }
+
+    #[tokio::test]
+    async fn a_take_knows_whether_the_user_acted_since_the_last_one_went_in() {
+        let t = tempfile::tempdir().unwrap();
+        let mut daemon = history_daemon(t.path());
+        daemon.idle_watch = crate::idle_watch::IdleWatch::simulated(true);
+        let take_at = |after: Duration| State::Recording {
+            started_at: Instant::now() + after,
+            model_override: None,
+        };
+
+        // The first take has nothing before it.
+        daemon.begin_osd_session(&take_at(Duration::ZERO));
+        assert_eq!(daemon.user_acted_since_last_take, None);
+        daemon.publish_osd_text_outcome("Hello there.");
+
+        // Its text went in and the seat went still until the next key.
+        daemon.idle_watch.simulate_idled(Instant::now());
+        daemon.begin_osd_session(&take_at(Duration::from_secs(2)));
+        assert_eq!(daemon.user_acted_since_last_take, Some(false));
+        daemon.publish_osd_text_outcome("And more.");
+
+        // This time the user clicked somewhere before the next take.
+        daemon.idle_watch.simulate_idled(Instant::now());
+        daemon.idle_watch.simulate_resumed(Instant::now());
+        daemon.begin_osd_session(&take_at(Duration::from_secs(2)));
+        assert_eq!(daemon.user_acted_since_last_take, Some(true));
+
+        // A take that delivered nothing leaves the watch on the last text,
+        // and a recording queued behind it is unknown.
+        daemon.publish_osd_outcome(osd::session::OutcomeKind::Cancelled, 0);
+        daemon.begin_osd_session(&take_at(Duration::from_secs(2)));
+        assert_eq!(daemon.user_acted_since_last_take, Some(true));
+        daemon.publish_osd_text_outcome("Third.");
+        let queued = State::Recording {
+            started_at: Instant::now() - Duration::from_secs(1),
+            model_override: None,
+        };
+        daemon.begin_osd_session(&queued);
+        assert_eq!(daemon.user_acted_since_last_take, None);
     }
 
     #[tokio::test]

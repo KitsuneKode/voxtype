@@ -2997,6 +2997,7 @@ When post-processing is enabled, voxtype automatically passes the previous dicta
 Your script receives:
 - **Stdin**: Current text only (existing scripts work unchanged)
 - **`$VOXTYPE_CONTEXT`**: Previous dictation text (optional, read it if you want context)
+- **`$VOXTYPE_USER_ACTED_SINCE_LAST_TAKE`**: `1` if you typed, clicked or moved the pointer since the previous dictation went in, `0` if not, unset when unknown (no Wayland session, or a compositor without `ext_idle_notifier_v1`). Join onto the previous text only on `0`
 
 Example usage in a cleanup script:
 ```bash

@@ -85,6 +85,7 @@ pub mod history;
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod hotkey_macos;
+pub mod idle_watch;
 pub mod language_selection;
 pub mod llm;
 pub mod logging;

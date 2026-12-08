@@ -3606,6 +3606,7 @@ When post-processing is enabled, voxtype passes the previous dictation's text vi
 
 - Stdin always contains only the current text (existing scripts work unchanged)
 - Scripts that want context can optionally read `$VOXTYPE_CONTEXT`
+- `$VOXTYPE_USER_ACTED_SINCE_LAST_TAKE` is `1` when the user typed, clicked or moved the pointer between the last delivered take and this one, `0` when they did not, and unset when that cannot be known. A script that joins a take onto the previous one should join only on `0`: on `1` the cursor may be somewhere else
 - In meeting mode, context is tracked per audio source (mic/loopback) to prevent speaker bleed
 
 See the example scripts in `examples/` for how to use `VOXTYPE_CONTEXT`.
@@ -6175,6 +6176,7 @@ until the daemon returns to idle:
 | `max_duration_secs` | The effective recording limit (config, then `VOXTYPE_MAX_DURATION_SECS`, then `--max-duration`) |
 | `engine` | Engine serving this recording, lowercase |
 | `model` | Model serving this recording, after any `--model` override |
+| `user_acted_since_last_take` | `true` when the user typed, clicked or moved the pointer between the last delivered take and this recording's start, `false` when the seat stayed still until the key that started it. Absent when unknown: no Wayland session, a compositor without `ext_idle_notifier_v1`, no take delivered yet, or a recording queued behind the last take |
 
 `outcome.json` is rewritten each time a session ends:
 

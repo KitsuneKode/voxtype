@@ -38,6 +38,12 @@ pub struct OsdSession {
     pub engine: String,
     /// Model serving this recording, after any `--model` override.
     pub model: String,
+    /// Whether the user typed, clicked or moved the pointer between the last
+    /// delivered take and this recording's start (`ext_idle_notifier_v1`).
+    /// Absent when that cannot be known: no Wayland session or notifier, no
+    /// take delivered yet, or a recording queued behind the last take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_acted_since_last_take: Option<bool>,
 }
 
 /// How a session ended, as published in `outcome.json`.
@@ -173,6 +179,7 @@ mod tests {
             max_duration_secs: 60,
             engine: "whisper".to_string(),
             model: "base.en".to_string(),
+            user_acted_since_last_take: None,
         }
     }
 
@@ -188,11 +195,31 @@ mod tests {
         assert_eq!(json["max_duration_secs"], 60);
         assert_eq!(json["engine"], "whisper");
         assert_eq!(json["model"], "base.en");
+        // Unknown is absent, not null: readers from before the field see
+        // the file they always saw.
+        assert!(json.get("user_acted_since_last_take").is_none());
 
         clear_session(dir.path());
         assert!(!dir.path().join(SESSION_FILE).exists());
         // Clearing again (already idle) is a no-op, not an error.
         clear_session(dir.path());
+    }
+
+    #[test]
+    fn a_known_answer_on_whether_the_user_acted_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        for acted in [false, true] {
+            write_session(
+                dir.path(),
+                &OsdSession {
+                    user_acted_since_last_take: Some(acted),
+                    ..session()
+                },
+            );
+            let text = std::fs::read_to_string(dir.path().join(SESSION_FILE)).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["user_acted_since_last_take"], acted);
+        }
     }
 
     #[test]
