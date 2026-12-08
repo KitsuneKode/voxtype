@@ -18,12 +18,25 @@
 //!   holds the transcript; if the user copied something in the meantime,
 //!   the restore is dropped rather than overwrite it.
 //!
-//! `wl-copy` serves one representation per invocation, so only one can be
-//! restored. A picture is kept before its link or markup (a copied image
-//! offers `text/html` beside `image/png`), then a file list, then a text
-//! representation, so a plain-text paste after the restore gives the
-//! original plain text rather than, say, HTML markup served under a text
-//! alias. When none of those is offered, the first type is kept.
+//! One representation is the one a restore always keeps: a picture before
+//! its link or markup (a copied image offers `text/html` beside
+//! `image/png`), then a file list, then a text representation, so a
+//! plain-text paste after the restore gives the original plain text rather
+//! than, say, HTML markup served under a text alias. When none of those is
+//! offered, the first type is kept. `wl-copy` serves one representation per
+//! invocation, so that is all it restores.
+//!
+//! The in-process clipboard (Wayland data control) keeps the rest too, so
+//! a rich copy comes back rich: markup, a file list, a JPEG beside the PNG
+//! ([`capture::capture_plan`]). Those extras are best effort and bounded
+//! so they can never hold a dictation up (see [`capture`]): read side by
+//! side, each within its own short deadline and size cap and all within a
+//! total cap, a type that misses any of that is left out. Text aliases and
+//! other picture formats are not read (the restore re-offers the text it
+//! kept under every alias), nor X11 meta targets. A password manager's
+//! `x-kde-passwordManagerHint` is not content either: the restore offers
+//! it again as `secret`, so clipboard history skips the restored password
+//! as it skipped the original.
 
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -58,11 +71,32 @@ pub(crate) const TEXT_TYPES: &[&str] = &[
     "TEXT",
 ];
 
-/// Clipboard content with the MIME type it was offered under.
+/// Clipboard content: the representation a restore always keeps, with the
+/// MIME type it was offered under, and any others read beside it.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClipboardContent {
     pub data: Vec<u8>,
     pub mime_type: String,
+    /// Other representations of the same copy (see [`capture_plan`]).
+    pub extra: Vec<Representation>,
+}
+
+/// One more representation of a copy.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Representation {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+impl ClipboardContent {
+    /// Content of one representation.
+    pub(crate) fn new(data: Vec<u8>, mime_type: impl Into<String>) -> Self {
+        Self {
+            data,
+            mime_type: mime_type.into(),
+            extra: Vec::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ClipboardContent {
@@ -70,7 +104,166 @@ impl std::fmt::Debug for ClipboardContent {
         f.debug_struct("ClipboardContent")
             .field("mime_type", &self.mime_type)
             .field("data", &format!("[{} bytes]", self.data.len()))
+            .field("extra", &self.extra)
             .finish()
+    }
+}
+
+impl std::fmt::Debug for Representation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{} bytes]", self.mime_type, self.data.len())
+    }
+}
+
+/// What the in-process clipboard reads beside the kept representation
+/// (only data control can read and restore more than one).
+#[cfg_attr(not(all(target_os = "linux", feature = "preedit")), allow(dead_code))]
+pub(crate) mod capture {
+    use super::{preferred_mime, ClipboardContent, Representation, TEXT_TYPES};
+    use std::time::Duration;
+
+    /// Largest representation kept beside the main one.
+    pub(crate) const MAX_EXTRA_BYTES: usize = 8 * 1024 * 1024;
+    /// Largest total of the representations kept beside the main one.
+    pub(crate) const MAX_EXTRAS_BYTES: usize = 16 * 1024 * 1024;
+    /// How long reading one extra representation may take. A live owner
+    /// answers in milliseconds; one that is slow to convert (a big picture to
+    /// JPEG) is left out rather than waited for.
+    pub(crate) const EXTRA_READ_TIMEOUT: Duration = Duration::from_millis(300);
+    /// Most representations read beside the main one.
+    pub(crate) const MAX_EXTRAS: usize = 12;
+
+    /// Set by password managers on a copied secret (KDE's convention, which
+    /// KeePassXC and others follow on Wayland): clipboard history skips it.
+    pub(crate) const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+    /// X11 selection targets that describe the selection rather than hold it
+    /// (XWayland apps can list them).
+    const META_TARGETS: &[&str] = &[
+        "TARGETS",
+        "MULTIPLE",
+        "TIMESTAMP",
+        "SAVE_TARGETS",
+        "DELETE",
+        "INSERT_PROPERTY",
+        "INSERT_SELECTION",
+    ];
+
+    /// Picture formats worth keeping beside the main one; any other is a
+    /// conversion of the same picture the owner offers on request.
+    const KEPT_PICTURES: &[&str] = &["image/png", "image/jpeg"];
+
+    /// Whether a password manager marked `content` as a secret.
+    pub(crate) fn is_secret(content: &ClipboardContent) -> bool {
+        content
+            .extra
+            .iter()
+            .any(|r| r.mime_type.eq_ignore_ascii_case(PASSWORD_HINT))
+    }
+
+    /// Which representations of a copy to read: the one a restore always keeps
+    /// ([`preferred_mime`]), and the others worth keeping beside it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct CapturePlan {
+        pub primary: String,
+        pub extras: Vec<String>,
+        /// A password manager marked the copy as a secret.
+        pub secret: bool,
+    }
+
+    /// Whether `mime` is a text type a restore offers under every text alias.
+    fn is_text_alias(mime: &str) -> bool {
+        TEXT_TYPES.iter().any(|t| t.eq_ignore_ascii_case(mime))
+            || mime.to_ascii_lowercase().starts_with("text/plain")
+    }
+
+    /// Plan the read of a copy offered under `types` (one per line). `None`
+    /// when nothing is offered. The extras skip text aliases of a text kept
+    /// already, other picture formats, meta targets and the password hint, keep
+    /// one text representation beside a non-text one, and stop at [`MAX_EXTRAS`].
+    pub(crate) fn capture_plan(types: &str) -> Option<CapturePlan> {
+        let mut offered: Vec<&str> = Vec::new();
+        for t in types.lines().map(str::trim).filter(|t| !t.is_empty()) {
+            if !offered.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+                offered.push(t);
+            }
+        }
+        let secret = offered
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(PASSWORD_HINT));
+        let content: Vec<&str> = offered
+            .into_iter()
+            .filter(|t| {
+                !t.eq_ignore_ascii_case(PASSWORD_HINT)
+                    && !META_TARGETS.iter().any(|m| m.eq_ignore_ascii_case(t))
+            })
+            .collect();
+        let primary = preferred_mime(&content.join("\n"))?;
+        let mut text_kept = is_text_alias(&primary);
+        let best_text = if text_kept {
+            None
+        } else {
+            preferred_mime(
+                &content
+                    .iter()
+                    .copied()
+                    .filter(|t| is_text_alias(t))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let mut extras = Vec::new();
+        for t in content {
+            if extras.len() >= MAX_EXTRAS {
+                break;
+            }
+            if t.eq_ignore_ascii_case(&primary) {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if is_text_alias(t) {
+                if text_kept || best_text.as_deref() != Some(t) {
+                    continue;
+                }
+                text_kept = true;
+            } else if lower.starts_with("image/") && !KEPT_PICTURES.contains(&lower.as_str()) {
+                continue;
+            }
+            extras.push(t.to_string());
+        }
+        Some(CapturePlan {
+            primary,
+            extras,
+            secret,
+        })
+    }
+
+    /// Bound the extras read for a copy: in plan order, each one read in full
+    /// within [`MAX_EXTRA_BYTES`] (the reader gives `None` otherwise), until
+    /// [`MAX_EXTRAS_BYTES`] is reached; a password hint is kept as `secret`.
+    pub(crate) fn with_extras(
+        mut content: ClipboardContent,
+        read: Vec<(String, Option<Vec<u8>>)>,
+        secret: bool,
+    ) -> ClipboardContent {
+        let mut total = 0usize;
+        for (mime_type, data) in read {
+            let Some(data) = data.filter(|d| !d.is_empty() && d.len() <= MAX_EXTRA_BYTES) else {
+                continue;
+            };
+            if total + data.len() > MAX_EXTRAS_BYTES {
+                continue;
+            }
+            total += data.len();
+            content.extra.push(Representation { mime_type, data });
+        }
+        if secret {
+            content.extra.push(Representation {
+                mime_type: PASSWORD_HINT.to_string(),
+                data: b"secret".to_vec(),
+            });
+        }
+        content
     }
 }
 
@@ -277,7 +470,7 @@ fn saved(data: Vec<u8>, mime_type: String) -> Snapshot {
             data.len()
         ));
     }
-    Snapshot::Saved(ClipboardContent { data, mime_type })
+    Snapshot::Saved(ClipboardContent::new(data, mime_type))
 }
 
 /// Whether the clipboard still holds `pasted`, the transcript this paste put
@@ -393,14 +586,12 @@ async fn write_after_read(
         }
         Settled::Read => {}
     }
-    match clipboard
-        .restore(original.data.clone(), &original.mime_type, source)
-        .await
-    {
+    match clipboard.restore(original, source).await {
         Ok(Some(restored)) => {
             // Reads of a restored text selection are all clipboard
-            // managers': count them for the next paste.
-            if data_control::is_text_type(&original.mime_type) {
+            // managers': count them for the next paste. Not of a secret,
+            // which they may skip.
+            if data_control::is_text_type(&original.mime_type) && !capture::is_secret(original) {
                 data_control::learn_watchers(restored);
             }
             RestoreOutcome::Restored
@@ -522,14 +713,12 @@ pub(crate) async fn wait_pending() -> Option<RestoreOutcome> {
 
 #[cfg(test)]
 mod tests {
+    use super::capture::*;
     use super::*;
 
     #[test]
     fn test_clipboard_content_debug_redacts_data() {
-        let content = ClipboardContent {
-            data: vec![1, 2, 3, 4, 5],
-            mime_type: "text/plain".to_string(),
-        };
+        let content = ClipboardContent::new(vec![1, 2, 3, 4, 5], "text/plain");
         let debug_str = format!("{:?}", content);
         assert!(debug_str.contains("[5 bytes]"));
         assert!(debug_str.contains("text/plain"));
@@ -592,10 +781,106 @@ mod tests {
     }
 
     fn content(data: &str) -> ClipboardContent {
-        ClipboardContent {
-            data: data.as_bytes().to_vec(),
-            mime_type: "text/plain".into(),
-        }
+        ClipboardContent::new(data.as_bytes().to_vec(), "text/plain")
+    }
+
+    fn plan(types: &[&str]) -> CapturePlan {
+        capture_plan(&types.join("\n")).expect("something offered")
+    }
+
+    #[test]
+    fn a_rich_copy_keeps_its_markup_and_links_beside_the_plain_text() {
+        let p = plan(&[
+            "text/html",
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+            "TEXT",
+            "text/uri-list",
+            "chromium/x-source-url",
+        ]);
+        assert_eq!(p.primary, "text/uri-list");
+        assert_eq!(
+            p.extras,
+            vec![
+                "text/html",
+                "text/plain;charset=utf-8",
+                "chromium/x-source-url"
+            ],
+            "one text representation; the restore offers its aliases"
+        );
+        assert!(!p.secret);
+
+        let p = plan(&["text/html", "text/plain;charset=utf-8", "UTF8_STRING"]);
+        assert_eq!(p.primary, "text/plain;charset=utf-8");
+        assert_eq!(p.extras, vec!["text/html"]);
+    }
+
+    #[test]
+    fn a_picture_keeps_png_and_jpeg_but_not_every_conversion() {
+        let p = plan(&[
+            "image/bmp",
+            "image/png",
+            "image/tiff",
+            "image/jpeg",
+            "image/x-ico",
+            "text/html",
+            "TARGETS",
+            "TIMESTAMP",
+        ]);
+        assert_eq!(p.primary, "image/png");
+        assert_eq!(p.extras, vec!["image/jpeg", "text/html"]);
+    }
+
+    #[test]
+    fn a_password_hint_is_remembered_not_read() {
+        let p = plan(&[
+            "x-kde-passwordManagerHint",
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+        ]);
+        assert_eq!(p.primary, "text/plain;charset=utf-8");
+        assert!(p.extras.is_empty());
+        assert!(p.secret);
+        assert!(capture_plan("x-kde-passwordManagerHint\nTARGETS\n").is_none());
+    }
+
+    #[test]
+    fn extras_stop_at_the_count_cap() {
+        let types: Vec<String> = (0..40).map(|i| format!("application/x-{i}")).collect();
+        let p = capture_plan(&types.join("\n")).unwrap();
+        assert_eq!(p.primary, "application/x-0");
+        assert_eq!(p.extras.len(), MAX_EXTRAS);
+    }
+
+    #[test]
+    fn oversized_extras_are_left_out_and_the_total_is_bounded() {
+        let base = ClipboardContent::new(b"plain".to_vec(), "text/plain;charset=utf-8");
+        let mb = |n: usize| Some(vec![b'x'; n * 1024 * 1024]);
+        let got = with_extras(
+            base,
+            vec![
+                ("text/html".into(), mb(9)),
+                ("image/png".into(), mb(7)),
+                ("image/jpeg".into(), mb(7)),
+                ("text/uri-list".into(), mb(3)),
+                ("application/x-a".into(), Some(b"small".to_vec())),
+                ("application/x-failed".into(), None),
+                ("application/x-empty".into(), Some(Vec::new())),
+            ],
+            true,
+        );
+        let kept: Vec<&str> = got.extra.iter().map(|r| r.mime_type.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec!["image/png", "image/jpeg", "application/x-a", PASSWORD_HINT],
+            "9 MiB is over the per-type cap; 3 MiB more would pass 16 MiB"
+        );
+        assert!(is_secret(&got));
+        assert_eq!(got.data, b"plain");
+        let extras: usize = got.extra.iter().map(|r| r.data.len()).sum();
+        assert!(extras <= MAX_EXTRAS_BYTES + 16);
     }
 
     #[test]

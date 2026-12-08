@@ -42,9 +42,10 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_source_v1::{self, ExtDataControlSourceV1},
 };
 
-use super::clipboard_restore::{
-    preferred_mime, ClipboardContent, Snapshot, READ_TIMEOUT, TEXT_TYPES,
+use super::clipboard_restore::capture::{
+    capture_plan, with_extras, EXTRA_READ_TIMEOUT, MAX_EXTRA_BYTES,
 };
+use super::clipboard_restore::{ClipboardContent, Snapshot, READ_TIMEOUT, TEXT_TYPES};
 
 /// Whether `mime` is one of the text types a text copy is offered under.
 pub(crate) fn is_text_type(mime: &str) -> bool {
@@ -64,18 +65,52 @@ struct Reads {
     keystroke: Option<Instant>,
 }
 
+/// What a selection offers: each MIME type with its data, the first the
+/// one a reader of an unknown type gets.
+type Offers = Vec<(String, Arc<[u8]>)>;
+
+/// The types and data that serve `content`: its main representation first,
+/// then the others it kept, then every text alias missing, served the first
+/// text representation (as `wl-copy` offers a text copy).
+pub(crate) fn offers(content: &ClipboardContent) -> Offers {
+    let mut out: Offers = Vec::with_capacity(content.extra.len() + TEXT_TYPES.len() + 1);
+    let all = std::iter::once((content.mime_type.as_str(), content.data.as_slice())).chain(
+        content
+            .extra
+            .iter()
+            .map(|r| (r.mime_type.as_str(), r.data.as_slice())),
+    );
+    for (mime, data) in all {
+        if !out.iter().any(|(m, _)| m.eq_ignore_ascii_case(mime)) {
+            out.push((mime.to_string(), Arc::from(data)));
+        }
+    }
+    let text = out
+        .iter()
+        .find(|(m, _)| is_text_type(m))
+        .map(|(_, d)| d.clone());
+    if let Some(text) = text {
+        for alias in TEXT_TYPES {
+            if !out.iter().any(|(m, _)| m.eq_ignore_ascii_case(alias)) {
+                out.push((alias.to_string(), text.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// A selection we serve. Kept alive by the connection thread until another
 /// copy replaces it.
 pub(crate) struct Source {
-    data: Arc<[u8]>,
+    offers: Offers,
     reads: Mutex<Reads>,
     changed: watch::Sender<u64>,
 }
 
 impl Source {
-    fn new(data: Arc<[u8]>) -> Arc<Self> {
+    fn new(offers: Offers) -> Arc<Self> {
         Arc::new(Self {
-            data,
+            offers,
             reads: Mutex::new(Reads::default()),
             changed: watch::Sender::new(0),
         })
@@ -109,13 +144,23 @@ impl Source {
         self.bump();
     }
 
+    /// The data offered as `mime`; the first offer's for a type not offered.
+    fn data_for(&self, mime: &str) -> Arc<[u8]> {
+        self.offers
+            .iter()
+            .find(|(m, _)| m.eq_ignore_ascii_case(mime))
+            .or_else(|| self.offers.first())
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| Arc::from(&[][..]))
+    }
+
     /// Serve one read on its own thread.
-    fn serve(self: &Arc<Self>, fd: OwnedFd) {
+    fn serve(self: &Arc<Self>, mime: &str, fd: OwnedFd) {
         self.reads().marks.push(ReadMark {
             started: Instant::now(),
         });
         self.bump();
-        let data = self.data.clone();
+        let data = self.data_for(mime);
         let spawned = std::thread::Builder::new()
             .name("voxtype-clip-send".into())
             .spawn(move || {
@@ -336,16 +381,23 @@ pub(crate) fn learn_watchers(source: Arc<Source>) {
     });
 }
 
+/// Pipes a snapshot reads: the main representation, the extras, and
+/// whether the copy is marked secret.
+struct Pending {
+    primary: (String, OwnedFd),
+    extras: Vec<(String, OwnedFd)>,
+    secret: bool,
+}
+
 enum Cmd {
     Copy {
-        data: Arc<[u8]>,
-        mimes: Vec<String>,
+        offers: Offers,
         /// Only if this source still holds the selection (a restore).
         over: Option<Arc<Source>>,
         reply: oneshot::Sender<Result<Option<Arc<Source>>, String>>,
     },
     Receive {
-        reply: oneshot::Sender<Result<Option<(String, OwnedFd)>, String>>,
+        reply: oneshot::Sender<Result<Option<Pending>, String>>,
     },
 }
 
@@ -377,37 +429,30 @@ impl Clipboard {
     /// Make `data` the clipboard, offered as `mime` (and the text aliases
     /// when it is text). Returns once the compositor has it.
     pub(crate) async fn copy(&self, data: Vec<u8>, mime: &str) -> Result<Arc<Source>, String> {
-        self.copy_over(data, mime, None)
+        self.copy_over(offers(&ClipboardContent::new(data, mime)), None)
             .await?
             .ok_or_else(|| "clipboard connection closed".to_string())
     }
 
-    /// Put `data` back on the clipboard unless `over`, the paste's source,
-    /// was replaced meanwhile: `Ok(None)` then.
+    /// Put `original` back on the clipboard, every representation it kept,
+    /// unless `over`, the paste's source, was replaced meanwhile:
+    /// `Ok(None)` then.
     pub(crate) async fn restore(
         &self,
-        data: Vec<u8>,
-        mime: &str,
+        original: &ClipboardContent,
         over: &Arc<Source>,
     ) -> Result<Option<Arc<Source>>, String> {
-        self.copy_over(data, mime, Some(over.clone())).await
+        self.copy_over(offers(original), Some(over.clone())).await
     }
 
     async fn copy_over(
         &self,
-        data: Vec<u8>,
-        mime: &str,
+        offers: Offers,
         over: Option<Arc<Source>>,
     ) -> Result<Option<Arc<Source>>, String> {
-        let mimes = if is_text_type(mime) {
-            TEXT_TYPES.iter().map(|t| t.to_string()).collect()
-        } else {
-            vec![mime.to_string()]
-        };
         let (reply, answer) = oneshot::channel();
         self.send(Cmd::Copy {
-            data: data.into(),
-            mimes,
+            offers,
             over,
             reply,
         })?;
@@ -418,7 +463,11 @@ impl Clipboard {
         }
     }
 
-    /// Read the clipboard as a restore would save it.
+    /// Read the clipboard as a restore would save it: the main
+    /// representation within `limit` and [`READ_TIMEOUT`], and beside it,
+    /// all at once, the extras within their own bounds (see
+    /// `clipboard_restore`), so the snapshot takes no longer than the main
+    /// read or [`EXTRA_READ_TIMEOUT`], whichever is longer.
     pub(crate) async fn snapshot(&self, limit: usize) -> Snapshot {
         let (reply, answer) = oneshot::channel();
         if let Err(e) = self.send(Cmd::Receive { reply }) {
@@ -429,15 +478,42 @@ impl Clipboard {
             Ok(Err(_)) => Err("clipboard connection closed".into()),
             Err(_) => Err("the compositor did not answer in time".into()),
         };
-        let (mime_type, fd) = match received {
+        let pending = match received {
             Ok(Some(got)) => got,
             Ok(None) => return Snapshot::Empty,
             Err(e) => return Snapshot::Failed(e),
         };
+        let (mime_type, fd) = pending.primary;
+        let extras: Vec<_> = pending
+            .extras
+            .into_iter()
+            .map(|(mime, fd)| {
+                let read = tokio::task::spawn_blocking(move || {
+                    read_bounded(fd, EXTRA_READ_TIMEOUT, MAX_EXTRA_BYTES)
+                });
+                (mime, read)
+            })
+            .collect();
         let read = tokio::task::spawn_blocking(move || read_bounded(fd, READ_TIMEOUT, limit)).await;
+        let mut extra_data = Vec::with_capacity(extras.len());
+        for (mime, read) in extras {
+            let data = match read.await {
+                Ok(Ok(data)) => Some(data),
+                Ok(Err(e)) => {
+                    tracing::debug!("clipboard: {} left out of the snapshot ({})", mime, e);
+                    None
+                }
+                Err(_) => None,
+            };
+            extra_data.push((mime, data));
+        }
         match read {
             Ok(Ok(data)) if data.is_empty() => Snapshot::Empty,
-            Ok(Ok(data)) => Snapshot::Saved(ClipboardContent { data, mime_type }),
+            Ok(Ok(data)) => Snapshot::Saved(with_extras(
+                ClipboardContent::new(data, mime_type),
+                extra_data,
+                pending.secret,
+            )),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Snapshot::Failed(format!(
                 "no answer within {:.0} s (the app that owns the clipboard may be frozen)",
                 READ_TIMEOUT.as_secs_f32()
@@ -555,7 +631,9 @@ impl Dispatch<ExtDataControlSourceV1, Arc<Source>> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_source_v1::Event::Send { fd, .. } => source.serve(fd),
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                source.serve(&mime_type, fd)
+            }
             ext_data_control_source_v1::Event::Cancelled => {
                 source.cancel();
                 proxy.destroy();
@@ -631,8 +709,7 @@ fn run(
         while let Some(cmd) = cmds.pop_front() {
             match cmd {
                 Cmd::Copy {
-                    data,
-                    mimes,
+                    offers,
                     over,
                     reply,
                 } => {
@@ -640,7 +717,8 @@ fn run(
                         let _ = reply.send(Ok(None));
                         continue;
                     }
-                    let source = Source::new(data);
+                    let mimes: Vec<String> = offers.iter().map(|(m, _)| m.clone()).collect();
+                    let source = Source::new(offers);
                     let proxy = app.manager.create_data_source(&app.qh, source.clone());
                     for mime in mimes {
                         proxy.offer(mime);
@@ -706,9 +784,9 @@ fn run(
     }
 }
 
-/// Ask the selection's owner for the type a restore keeps; the caller reads
-/// the returned pipe.
-fn receive(app: &mut App) -> Result<Option<(String, OwnedFd)>, String> {
+/// Ask the selection's owner for every type a restore keeps (see
+/// [`capture_plan`]); the caller reads the returned pipes.
+fn receive(app: &mut App) -> Result<Option<Pending>, String> {
     let Some(offer) = &app.selection else {
         return Ok(None);
     };
@@ -716,13 +794,27 @@ fn receive(app: &mut App) -> Result<Option<(String, OwnedFd)>, String> {
         .data::<OfferTypes>()
         .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).join("\n"))
         .unwrap_or_default();
-    let Some(mime) = preferred_mime(&types) else {
+    let Some(plan) = capture_plan(&types) else {
         return Ok(None);
     };
-    let (read, write) = pipe().map_err(|e| e.to_string())?;
-    offer.receive(mime.clone(), write.as_fd());
-    drop(write);
-    Ok(Some((mime, read)))
+    let ask = |mime: &str| -> Result<OwnedFd, String> {
+        let (read, write) = pipe().map_err(|e| e.to_string())?;
+        offer.receive(mime.to_string(), write.as_fd());
+        Ok(read)
+    };
+    let primary = (plan.primary.clone(), ask(&plan.primary)?);
+    let mut extras = Vec::with_capacity(plan.extras.len());
+    for mime in plan.extras {
+        // Out of descriptors is no reason to lose the main representation.
+        if let Ok(fd) = ask(&mime) {
+            extras.push((mime, fd));
+        }
+    }
+    Ok(Some(Pending {
+        primary,
+        extras,
+        secret: plan.secret,
+    }))
 }
 
 #[cfg(test)]

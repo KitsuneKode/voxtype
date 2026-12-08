@@ -121,8 +121,9 @@ fn a_newer_copy_always_wins() {
 enum Held {
     /// A client's data-control source.
     Source(ssrc::ExtDataControlSourceV1),
-    /// An app's copy, served by the compositor itself.
-    App { mimes: Vec<String>, data: Vec<u8> },
+    /// An app's copy, served by the compositor itself: each type with its
+    /// data ([`HANG`] for a type the app never answers).
+    App(Vec<(String, Vec<u8>)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +149,7 @@ impl Server {
     fn mimes(&self) -> Vec<String> {
         match &self.held {
             None => Vec::new(),
-            Some(Held::App { mimes, .. }) => mimes.clone(),
+            Some(Held::App(reps)) => reps.iter().map(|(m, _)| m.clone()).collect(),
             Some(Held::Source(src)) => src
                 .data::<SourceTypes>()
                 .map(|m| m.lock().unwrap().clone())
@@ -204,9 +205,19 @@ impl Server {
     fn serve(&self, mime: &str, fd: OwnedFd) -> Option<()> {
         match self.held.as_ref()? {
             Held::Source(src) => src.send(mime.to_string(), fd.as_fd()),
-            Held::App { data, .. } => {
-                let data = data.clone();
-                std::thread::spawn(move || write_bounded(fd, &data, READ_TIMEOUT));
+            Held::App(reps) => {
+                let data = reps
+                    .iter()
+                    .find(|(m, _)| m == mime)
+                    .or_else(|| reps.first())
+                    .map(|(_, d)| d.clone())
+                    .unwrap_or_default();
+                if data == HANG {
+                    // Never written, never closed: a frozen owner.
+                    std::mem::forget(fd);
+                } else {
+                    std::thread::spawn(move || write_bounded(fd, &data, READ_TIMEOUT));
+                }
             }
         }
         Some(())
@@ -329,11 +340,14 @@ impl wayland_server::Dispatch<soffer::ExtDataControlOfferV1, ()> for Server {
     }
 }
 
+/// Data of a type the fake app never answers.
+const HANG: &[u8] = b"<never answers>";
+
 enum Do {
-    /// An app copies `data` as text.
-    AppCopy(Vec<u8>),
-    /// The app the paste went to reads the selection as text.
-    AppPaste(std::sync::mpsc::Sender<Vec<u8>>),
+    /// An app copies: each type with its data.
+    AppCopy(Vec<(String, Vec<u8>)>),
+    /// The app the paste went to reads the selection as this type.
+    AppPaste(String, std::sync::mpsc::Sender<Vec<u8>>),
 }
 
 /// Start the fake compositor with `watchers` clipboard managers, and our
@@ -362,17 +376,14 @@ fn start(watchers: usize) -> (&'static Clipboard, FakeRef) {
             }
             loop {
                 match rx.try_recv() {
-                    Ok(Do::AppCopy(data)) => state.set(Some(Held::App {
-                        mimes: TEXT_TYPES.iter().map(|t| t.to_string()).collect(),
-                        data,
-                    })),
-                    Ok(Do::AppPaste(reply)) => {
+                    Ok(Do::AppCopy(reps)) => state.set(Some(Held::App(reps))),
+                    Ok(Do::AppPaste(mime, reply)) => {
                         state
                             .log
                             .lock()
                             .unwrap()
                             .push((Instant::now(), Ev::AppRead));
-                        let read = state.read_into_pipe("text/plain;charset=utf-8");
+                        let read = state.read_into_pipe(&mime);
                         std::thread::spawn(move || {
                             let data = read
                                 .map(|fd| read_bounded(fd, READ_TIMEOUT, usize::MAX).unwrap())
@@ -483,10 +494,7 @@ async fn a_copy_made_after_the_paste_is_kept() {
         .await
         .unwrap();
     source.mark_keystroke();
-    let original = ClipboardContent {
-        data: b"older".to_vec(),
-        mime_type: "text/plain;charset=utf-8".into(),
-    };
+    let original = ClipboardContent::new(b"older".to_vec(), "text/plain;charset=utf-8");
     let restore = tokio::spawn(restore_after_read(
         clipboard,
         original,
@@ -508,10 +516,7 @@ async fn without_a_read_the_clipboard_comes_back_at_the_cap() {
         .await
         .unwrap();
     source.mark_keystroke();
-    let original = ClipboardContent {
-        data: b"older".to_vec(),
-        mime_type: "text/plain;charset=utf-8".into(),
-    };
+    let original = ClipboardContent::new(b"older".to_vec(), "text/plain;charset=utf-8");
     let started = Instant::now();
     let outcome = restore_after_read(
         clipboard,
@@ -528,23 +533,188 @@ async fn without_a_read_the_clipboard_comes_back_at_the_cap() {
     assert_eq!(fake.app_paste().await, "older");
 }
 
+/// Paste the dictation over `original` and let the restore run with no
+/// app reading (it restores at the 300 ms cap).
+async fn paste_and_restore(clipboard: &'static Clipboard, original: ClipboardContent) {
+    let source = clipboard
+        .copy(b"dictation".to_vec(), "text/plain;charset=utf-8")
+        .await
+        .unwrap();
+    source.mark_keystroke();
+    let outcome = restore_after_read(
+        clipboard,
+        original,
+        source,
+        SettleRule {
+            cap: Duration::from_millis(300),
+            ..rule(Some(0))
+        },
+    )
+    .await;
+    assert_eq!(outcome, RestoreOutcome::Restored);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n fake picture";
+
+/// A rich copy (markup, plain text, a picture) comes back with every
+/// representation, each serving its own data, and text under every alias.
+#[tokio::test]
+async fn a_rich_copy_comes_back_with_every_representation() {
+    let (clipboard, fake) = start(0);
+    fake.app_copy_as(&[
+        ("text/html", b"<b>hi</b>"),
+        ("text/plain;charset=utf-8", b"hi"),
+        ("UTF8_STRING", b"hi"),
+        ("image/png", PNG),
+        ("image/bmp", b"BM not worth keeping"),
+    ]);
+    settle_quietly().await;
+    let Snapshot::Saved(original) = clipboard.snapshot(usize::MAX).await else {
+        panic!("no snapshot");
+    };
+    assert_eq!(original.mime_type, "image/png");
+    assert_eq!(original.data, PNG);
+    let extra: Vec<&str> = original
+        .extra
+        .iter()
+        .map(|r| r.mime_type.as_str())
+        .collect();
+    assert_eq!(extra, vec!["text/html", "text/plain;charset=utf-8"]);
+
+    paste_and_restore(clipboard, original).await;
+    assert_eq!(fake.app_paste_as("image/png").await, PNG);
+    assert_eq!(fake.app_paste_as("text/html").await, b"<b>hi</b>");
+    assert_eq!(fake.app_paste().await, "hi");
+    assert_eq!(fake.app_paste_as("UTF8_STRING").await, b"hi");
+    let offered = fake
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|(_, e)| match e {
+            Ev::Set(types) => Some(types),
+            Ev::AppRead => None,
+        })
+        .unwrap();
+    assert_eq!(offered[0], "image/png");
+    assert!(offered.contains(&"text/html".to_string()));
+    assert!(!offered.contains(&"image/bmp".to_string()));
+    for alias in TEXT_TYPES {
+        assert!(offered.contains(&alias.to_string()), "{alias} not offered");
+    }
+}
+
+/// An owner that never answers for one extra type costs the snapshot at
+/// most the extra read's bound, and the rest is still saved.
+#[tokio::test]
+async fn a_type_the_owner_never_answers_does_not_hold_the_dictation() {
+    let (clipboard, fake) = start(0);
+    fake.app_copy_as(&[
+        ("text/plain;charset=utf-8", b"kept"),
+        ("text/html", HANG),
+        ("text/uri-list", b"file:///tmp/a"),
+    ]);
+    settle_quietly().await;
+    let started = Instant::now();
+    let Snapshot::Saved(original) = clipboard.snapshot(usize::MAX).await else {
+        panic!("no snapshot");
+    };
+    let took = started.elapsed();
+    assert!(
+        took < EXTRA_READ_TIMEOUT + Duration::from_millis(400),
+        "snapshot took {took:?}"
+    );
+    assert_eq!(original.mime_type, "text/uri-list");
+    let extra: Vec<&str> = original
+        .extra
+        .iter()
+        .map(|r| r.mime_type.as_str())
+        .collect();
+    assert_eq!(extra, vec!["text/plain;charset=utf-8"]);
+}
+
+/// A password manager's copy is restored with its hint, so clipboard
+/// history skips it again.
+#[tokio::test]
+async fn a_secret_comes_back_marked_secret() {
+    let (clipboard, fake) = start(0);
+    fake.app_copy_as(&[
+        ("text/plain;charset=utf-8", b"hunter2"),
+        ("x-kde-passwordManagerHint", b"secret"),
+    ]);
+    settle_quietly().await;
+    let Snapshot::Saved(original) = clipboard.snapshot(usize::MAX).await else {
+        panic!("no snapshot");
+    };
+    assert!(crate::output::clipboard_restore::capture::is_secret(
+        &original
+    ));
+    assert_eq!(original.data, b"hunter2");
+    paste_and_restore(clipboard, original).await;
+    assert_eq!(fake.app_paste().await, "hunter2");
+    assert_eq!(
+        fake.app_paste_as("x-kde-passwordManagerHint").await,
+        b"secret"
+    );
+}
+
+#[test]
+fn offers_put_the_kept_type_first_and_alias_text() {
+    let mut content = ClipboardContent::new(b"<p>".to_vec(), "text/html");
+    content
+        .extra
+        .push(crate::output::clipboard_restore::Representation {
+            mime_type: "UTF8_STRING".into(),
+            data: b"p".to_vec(),
+        });
+    let got: Vec<(String, Vec<u8>)> = offers(&content)
+        .into_iter()
+        .map(|(m, d)| (m, d.to_vec()))
+        .collect();
+    assert_eq!(got[0], ("text/html".to_string(), b"<p>".to_vec()));
+    assert_eq!(got[1], ("UTF8_STRING".to_string(), b"p".to_vec()));
+    assert_eq!(got.len(), 1 + TEXT_TYPES.len());
+    assert!(got[2..].iter().all(|(_, d)| d == b"p"));
+    // A picture alone offers only itself.
+    let png = offers(&ClipboardContent::new(PNG.to_vec(), "image/png"));
+    assert_eq!(png.len(), 1);
+}
+
 struct FakeRef {
     tx: std::sync::mpsc::Sender<Do>,
     log: Arc<Mutex<Vec<(Instant, Ev)>>>,
 }
 
 impl FakeRef {
+    /// An app copies `data` as text, under every text alias.
     fn app_copy(&self, data: &str) {
-        self.tx.send(Do::AppCopy(data.as_bytes().to_vec())).unwrap();
+        self.app_copy_as(
+            &TEXT_TYPES
+                .iter()
+                .map(|t| (*t, data.as_bytes()))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn app_copy_as(&self, reps: &[(&str, &[u8])]) {
+        self.tx
+            .send(Do::AppCopy(
+                reps.iter()
+                    .map(|(m, d)| (m.to_string(), d.to_vec()))
+                    .collect(),
+            ))
+            .unwrap();
     }
 
     async fn app_paste(&self) -> String {
+        String::from_utf8(self.app_paste_as("text/plain;charset=utf-8").await).unwrap()
+    }
+
+    async fn app_paste_as(&self, mime: &str) -> Vec<u8> {
         let (reply, got) = std::sync::mpsc::channel();
-        self.tx.send(Do::AppPaste(reply)).unwrap();
-        let data = tokio::task::spawn_blocking(move || got.recv().unwrap())
+        self.tx.send(Do::AppPaste(mime.to_string(), reply)).unwrap();
+        tokio::task::spawn_blocking(move || got.recv().unwrap())
             .await
-            .unwrap();
-        String::from_utf8(data).unwrap()
+            .unwrap()
     }
 
     fn events(&self) -> Vec<(Instant, Ev)> {
