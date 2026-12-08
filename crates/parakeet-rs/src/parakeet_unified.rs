@@ -702,6 +702,12 @@ impl ParakeetUnified {
             .collect())
     }
 
+    /// Length of one encoder frame (the unit of [`OfflineDecode::tokens`]
+    /// frames), in seconds.
+    pub fn encoder_frame_secs(&self) -> f32 {
+        Self::encoder_frame_to_seconds(1)
+    }
+
     /// The tokenizer, to encode candidate text and read pieces back.
     pub fn vocab(&self) -> &SentencePieceVocab {
         &self.vocab

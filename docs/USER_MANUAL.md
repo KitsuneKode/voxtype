@@ -440,14 +440,28 @@ voxtype --hotkey PAUSE      # Use different hotkey
 
 ### `voxtype transcribe <file>`
 
-Transcribe an audio file without running the daemon.
+Transcribe an audio file.
 
 ```bash
 voxtype transcribe recording.wav
 voxtype --model large-v3 transcribe interview.wav  # Use specific model
+voxtype transcribe --json recording.wav            # One JSON object on stdout
+voxtype transcribe --json --words recording.wav    # ...with a time for each word
+voxtype transcribe --no-daemon recording.wav       # Always load the model here
 ```
 
 Supported formats: WAV (16-bit PCM, 16kHz mono recommended)
+
+`--json` prints `{"text", "duration_ms", "engine", "timing_source"}`, and with `--words` a `"words"` array of `{"word", "start_ms", "end_ms"}` (progress lines go to stderr). `text` has your `[text]` replacements applied; the words are as recognized. Word times never go backwards, never overlap and never pass `duration_ms`. `timing_source` says where they come from:
+
+| `timing_source` | Engine | Word times |
+|---|---|---|
+| `tdt` | Parakeet TDT | the decoder's own frames and predicted durations |
+| `rnnt` | Parakeet unified (streaming) | the frames the decoder emitted each word on |
+| `whisper` | Whisper | Whisper's segment times, words spread within each |
+| `estimated` | the rest | spread over the audio by word length |
+
+When the daemon is running idle with its model loaded, the file is transcribed there, with no model to load. It never interrupts a dictation: a daemon that is recording, transcribing, in a meeting or already on another file declines, as it does a file it will not open (not a regular file, over 256 MB or 30 minutes), and the file is then transcribed in this process. So is a file with `--model` or `--no-daemon`, or with an `--engine` other than the daemon's.
 
 If the daemon fails to transcribe a recording, it saves the audio to `~/.local/state/voxtype/failed-audio/` and its notification and log line give the exact `voxtype transcribe` command to retry it. The 20 most recent failed recordings are kept, readable only by your user. Set `[audio] keep_failed_recordings = false` to keep none.
 

@@ -36,6 +36,7 @@
 use super::parakeet::{build_execution_config, performance_cores, resolve_model_path};
 use super::streaming::{StreamHandle, StreamProgress, StreamingEvent, StreamingTranscriber};
 use super::vocab_rescore::{self, SpanScorer, TermSource};
+use super::words::{self, FrameToken, TimingSource, WordTranscript};
 use super::{TimedSegment, Transcriber};
 use crate::config::ParakeetConfig;
 use crate::error::TranscribeError;
@@ -254,6 +255,65 @@ impl Transcriber for ParakeetStreamingTranscriber {
         ))
     }
 
+    /// Words timed by the encoder frame the transducer emitted each token
+    /// on (this model has no duration head, so a token lasts one frame and
+    /// a word runs from its first token's frame to just past its last).
+    /// Decoded piece by piece like `transcribe`, with the same vocabulary,
+    /// but on an instance of its own: a dictation's final pass never waits
+    /// for it, only for each piece's encoder run on the shared weights.
+    fn transcribe_words(&self, samples: &[f32]) -> Result<WordTranscript, TranscribeError> {
+        if samples.is_empty() {
+            return Err(TranscribeError::AudioFormat(
+                "Empty audio buffer".to_string(),
+            ));
+        }
+        let started = std::time::Instant::now();
+        let mut instance = self.instance(self.streaming_config)?;
+        let frame_ms = f64::from(instance.encoder_frame_secs()) * 1000.0;
+        let terms = self.vocabulary.terms();
+        let mut parts = Vec::new();
+        let mut found = Vec::new();
+        for (start, end) in self.pieces(samples) {
+            let piece = &samples[start..end];
+            let pad = end == samples.len() && ends_in_speech(piece);
+            instance.set_offline_trailing_silence(if pad { self.pad } else { 0 });
+            let decode = instance.decode_offline(piece.to_vec()).map_err(|e| {
+                TranscribeError::InferenceFailed(format!("ParakeetUnified inference failed: {}", e))
+            })?;
+            let framed = match self.rescore(&instance, &decode, &terms) {
+                Some((_, accepted)) => vocab_rescore::with_frames(&decode.tokens, &accepted, |t| {
+                    instance.vocab().encode(t)
+                }),
+                None => decode.tokens.clone(),
+            };
+            let ids: Vec<usize> = framed.iter().map(|t| t.0).collect();
+            let text = instance.vocab().decode(&ids);
+            if !text.trim().is_empty() {
+                parts.push(text.trim().to_string());
+            }
+            let tokens: Vec<FrameToken> = framed
+                .iter()
+                .map(|&(id, frame)| FrameToken {
+                    text: instance.vocab().decode_single(id),
+                    frame,
+                    duration: 0,
+                })
+                .collect();
+            found.extend(words::words_from_frames(
+                &tokens,
+                frame_ms,
+                words::sample_ms(start),
+            ));
+        }
+        let text = parts.join(" ");
+        super::log_transcription("Parakeet word-timed transcription", started, &text);
+        Ok(WordTranscript {
+            text,
+            words: words::settle(found, words::duration_ms(samples.len())),
+            timing_source: TimingSource::Rnnt,
+        })
+    }
+
     fn as_streaming(&self) -> Option<&dyn StreamingTranscriber> {
         Some(self)
     }
@@ -317,11 +377,7 @@ impl ParakeetStreamingTranscriber {
         // Long recordings are decoded piece by piece, cut at pauses: see
         // `segment::plan_segments`. A recording shorter than one piece is a
         // single full-context decode, exactly as before.
-        let segments = if self.segment_secs > 0.0 {
-            super::segment::plan_segments(samples, 16000, self.segment_secs)
-        } else {
-            vec![(0, samples.len())]
-        };
+        let segments = self.pieces(samples);
         let terms = self.vocabulary.terms();
         let mut parts = Vec::with_capacity(segments.len());
         for (start, end) in segments {
@@ -347,6 +403,17 @@ impl ParakeetStreamingTranscriber {
         Ok(parts.join(" "))
     }
 
+    /// The pieces a recording is decoded in, cut at pauses: see
+    /// `segment::plan_segments`. A recording shorter than one piece is a
+    /// single full-context decode.
+    fn pieces(&self, samples: &[f32]) -> Vec<(usize, usize)> {
+        if self.segment_secs > 0.0 {
+            super::segment::plan_segments(samples, 16000, self.segment_secs)
+        } else {
+            vec![(0, samples.len())]
+        }
+    }
+
     /// Offline decode of one piece, rescored against `terms`.
     fn decode_with_vocabulary(
         &self,
@@ -355,31 +422,43 @@ impl ParakeetStreamingTranscriber {
         terms: &[vocab_rescore::Term],
     ) -> parakeet_rs::Result<String> {
         let decode = batch.decode_offline(piece.to_vec())?;
-        let started = std::time::Instant::now();
-        let scorer = UnifiedScorer {
-            model: batch,
-            decode: &decode,
+        let ids = match self.rescore(batch, &decode, terms) {
+            Some((ids, _)) => ids,
+            None => decode.tokens.iter().map(|t| t.0).collect(),
         };
-        let ids = match vocab_rescore::rescore(
+        Ok(batch.vocab().decode(&ids))
+    }
+
+    /// `decode` rescored against `terms`: the new ids and the replacements
+    /// made, `None` when nothing changed.
+    fn rescore(
+        &self,
+        model: &ParakeetUnified,
+        decode: &OfflineDecode,
+        terms: &[vocab_rescore::Term],
+    ) -> Option<(Vec<usize>, Vec<vocab_rescore::Replacement>)> {
+        if terms.is_empty() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let scorer = UnifiedScorer { model, decode };
+        let rescored = vocab_rescore::rescore(
             &decode.tokens,
             decode.frame_count,
             terms,
             self.vocabulary_boost,
             &scorer,
-        ) {
-            Some((ids, replacements)) => {
-                tracing::info!(count = replacements.len(), "Parakeet vocabulary applied");
-                ids
-            }
-            None => decode.tokens.iter().map(|t| t.0).collect(),
-        };
+        );
+        if let Some((_, replacements)) = &rescored {
+            tracing::info!(count = replacements.len(), "Parakeet vocabulary applied");
+        }
         let ms = started.elapsed().as_millis();
         if ms >= 100 {
             tracing::info!("Parakeet vocabulary rescoring took {}ms", ms);
         } else {
             tracing::debug!("Parakeet vocabulary rescoring took {}ms", ms);
         }
-        Ok(batch.vocab().decode(&ids))
+        rescored
     }
 }
 

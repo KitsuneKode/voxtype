@@ -1320,12 +1320,51 @@ mod tests {
     fn test_transcribe_engine_flag() {
         let cli = Cli::parse_from(["voxtype", "transcribe", "test.wav", "--engine", "moonshine"]);
         match cli.command {
-            Some(Commands::Transcribe { file, engine }) => {
+            Some(Commands::Transcribe { file, engine, .. }) => {
                 assert_eq!(file, std::path::PathBuf::from("test.wav"));
                 assert_eq!(engine, Some("moonshine".to_string()));
             }
             _ => panic!("Expected Transcribe command"),
         }
+    }
+
+    #[test]
+    fn transcribe_json_words_and_no_daemon_flags() {
+        let cli = Cli::parse_from(["voxtype", "transcribe", "a.wav"]);
+        match cli.command {
+            Some(Commands::Transcribe {
+                json,
+                words,
+                no_daemon,
+                ..
+            }) => assert!(!json && !words && !no_daemon),
+            _ => panic!("Expected Transcribe command"),
+        }
+        let cli = Cli::parse_from([
+            "voxtype",
+            "transcribe",
+            "--json",
+            "--words",
+            "--no-daemon",
+            "a.wav",
+        ]);
+        match cli.command {
+            Some(Commands::Transcribe {
+                file,
+                json,
+                words,
+                no_daemon,
+                ..
+            }) => {
+                assert_eq!(file, std::path::PathBuf::from("a.wav"));
+                assert!(json && words && no_daemon);
+            }
+            _ => panic!("Expected Transcribe command"),
+        }
+        assert!(
+            Cli::try_parse_from(["voxtype", "transcribe", "--words", "a.wav"]).is_err(),
+            "--words needs --json"
+        );
     }
 
     #[test]

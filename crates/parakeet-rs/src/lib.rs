@@ -74,12 +74,13 @@ mod timestamps;
 mod transcriber;
 mod vocab;
 
+pub use decoder_tdt::TdtToken;
 pub use error::{Error, Result};
 #[cfg(feature = "cuda")]
 pub use execution::{CudaConvAlgorithmSearch, CudaOptions};
 pub use execution::{ExecutionProvider, ModelConfig as ExecutionConfig};
 pub use parakeet::Parakeet;
-pub use parakeet_tdt::ParakeetTDT;
+pub use parakeet_tdt::{ParakeetTDT, TdtTranscript};
 pub use timestamps::TimestampMode;
 pub use transcriber::*;
 

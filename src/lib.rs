@@ -109,6 +109,7 @@ pub mod take_counts;
 pub(crate) mod test_support;
 pub mod text;
 pub mod transcribe;
+pub mod transcribe_service;
 #[cfg(target_os = "linux")]
 pub mod tray;
 pub mod tui;

@@ -2051,7 +2051,10 @@ pub struct Daemon {
     idle_since: std::sync::atomic::AtomicU64,
     /// Whether the last state written was idle, so a repeated idle write
     /// does not move `idle_since` forward.
-    last_state_idle: std::sync::atomic::AtomicBool,
+    last_state_idle: Arc<std::sync::atomic::AtomicBool>,
+    /// A meeting is running, for the file transcription service
+    /// ([`crate::transcribe_service`]); refreshed every loop turn.
+    meeting_running: Arc<std::sync::atomic::AtomicBool>,
     // Whether this session's outcome has been published. The first one
     // wins: some paths report a specific outcome (no speech) and then
     // fall through a generic one (empty result) on the way to idle.
@@ -2376,7 +2379,8 @@ impl Daemon {
             osd_session_started_at_ms: 0,
             osd_session_suppressed: std::sync::atomic::AtomicBool::new(false),
             idle_since: std::sync::atomic::AtomicU64::new(0),
-            last_state_idle: std::sync::atomic::AtomicBool::new(true),
+            last_state_idle: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            meeting_running: Arc::default(),
             osd_outcome_sent: std::sync::atomic::AtomicBool::new(false),
             model_upgrade_pending,
             history,
@@ -4309,6 +4313,27 @@ impl Daemon {
         handle.watch();
         self.take_clauses = Some(handle);
         Some(Box::new(move |clause: &str| file.push(clause)))
+    }
+
+    /// Serve `voxtype transcribe` on the resident model while idle (see
+    /// [`crate::transcribe_service`]). Failure to bind is not fatal: the
+    /// command then transcribes in-process.
+    fn start_file_service(&self) {
+        let service = crate::transcribe_service::Service::new(
+            self.preloaded_shared.clone(),
+            self.last_state_idle.clone(),
+            vec![self.meeting_running.clone(), self.final_pass_busy.clone()],
+            self.config.engine.name().to_string(),
+        );
+        let socket = crate::transcribe_service::socket_path();
+        match service.start(&socket) {
+            Ok(()) => tracing::info!("File transcription socket: {:?}", socket),
+            Err(e) => tracing::warn!(
+                "Could not start the file transcription socket at {:?}: {}",
+                socket,
+                e
+            ),
+        }
     }
 
     /// Keep the intake's copy of `transcriber_preloaded` current.
@@ -9757,6 +9782,8 @@ impl Daemon {
         });
         let _calendar_refresh = AbortOnDrop(calendar_refresh);
 
+        self.start_file_service();
+
         crate::daemon_status::publish_version();
 
         tracing::info!("Output mode: {:?}", self.config.output.mode);
@@ -10012,6 +10039,8 @@ impl Daemon {
 
         loop {
             self.share_preloaded_model();
+            self.meeting_running
+                .store(self.meeting_active(), std::sync::atomic::Ordering::Release);
             if state.is_idle() {
                 if let Some(pass) = self.queued_final_pass.take() {
                     pass.abandon();

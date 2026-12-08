@@ -1,7 +1,7 @@
 use crate::audio;
 use crate::config::PreprocessorConfig;
 use crate::decoder::TranscriptionResult;
-use crate::decoder_tdt::ParakeetTDTDecoder;
+use crate::decoder_tdt::{ParakeetTDTDecoder, TdtToken, ENCODER_STRIDE};
 use crate::error::{Error, Result};
 use crate::execution::ModelConfig as ExecutionConfig;
 use crate::model_tdt::ParakeetTDTModel;
@@ -84,6 +84,44 @@ impl ParakeetTDT {
     pub fn preprocessor_config(&self) -> &PreprocessorConfig {
         &self.preprocessor_config
     }
+
+    /// Like [`Transcriber::transcribe_samples`] in token mode, but keeps each
+    /// token's encoder frame and predicted duration, so callers can time
+    /// words by what the decoder actually did.
+    pub fn transcribe_frames(
+        &mut self,
+        audio: Vec<f32>,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<TdtTranscript> {
+        let features =
+            audio::extract_features_raw(audio, sample_rate, channels, &self.preprocessor_config)?;
+        let (tokens, frame_indices, durations) = self.model.forward(features)?;
+        let tokens = self
+            .decoder
+            .decode_frames(&tokens, &frame_indices, &durations);
+        let text = tokens
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        Ok(TdtTranscript {
+            text,
+            tokens,
+            frame_secs: (ENCODER_STRIDE * self.preprocessor_config.hop_length) as f32
+                / self.preprocessor_config.sampling_rate as f32,
+        })
+    }
+}
+
+/// A TDT transcript with the decoder's own timing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TdtTranscript {
+    pub text: String,
+    pub tokens: Vec<TdtToken>,
+    /// Length of one encoder frame, in seconds.
+    pub frame_secs: f32,
 }
 
 impl Transcriber for ParakeetTDT {

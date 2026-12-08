@@ -15,6 +15,8 @@
 //! - Optionally OpenVINO Whisper for Intel NPU/CPU/GPU (when `openvino-whisper` feature is enabled)
 
 pub mod cli;
+/// WAV files as 16 kHz mono, for `voxtype transcribe`.
+pub mod file;
 pub mod lines;
 mod metadata;
 pub use metadata::RuntimeMetadata;
@@ -33,6 +35,8 @@ pub mod whisper;
 /// Long-audio windowing shared by the engines with a bounded input length.
 /// Deliberately not feature-gated: see the module docs.
 pub mod window;
+/// Word timings for `voxtype transcribe --json --words`.
+pub mod words;
 pub mod worker;
 
 pub use sliding_window::{SlidingWindowConfig, SlidingWindowStreamingTranscriber};
@@ -169,6 +173,15 @@ pub trait Transcriber: Send + Sync {
                 end_secs: duration,
             }])
         }
+    }
+
+    /// The transcript with a time for each word (`voxtype transcribe --json
+    /// --words`). Engines whose decoder knows when each word was said
+    /// override this; the default spreads the words over the clip by
+    /// length and labels them [`words::TimingSource::Estimated`].
+    fn transcribe_words(&self, samples: &[f32]) -> Result<words::WordTranscript, TranscribeError> {
+        let text = self.transcribe(samples)?;
+        Ok(words::WordTranscript::estimated(text, samples.len()))
     }
 
     /// Whether transcribing a short clip costs proportionally less than a

@@ -19,7 +19,15 @@ pub enum Commands {
     #[command(hide = true)]
     AppLaunch,
 
-    /// Transcribe an audio file (WAV, 16kHz, mono)
+    /// Transcribe an audio file (WAV, any rate, mono or stereo)
+    #[command(after_help = "EXAMPLES:
+  voxtype transcribe take.wav                 Print the transcript
+  voxtype transcribe --json take.wav          Print it as JSON
+  voxtype transcribe --json --words take.wav  JSON with a time for each word
+  voxtype transcribe --no-daemon take.wav     Load the model here, never use the daemon's
+
+When a voxtype daemon is running idle with its model loaded, the file is
+transcribed there (no model load); otherwise, or with --no-daemon, here.")]
     Transcribe {
         /// Path to audio file
         file: std::path::PathBuf,
@@ -31,6 +39,29 @@ pub enum Commands {
             long_help = format!("Override transcription engine: {}", super::ENGINE_NAMES_CSV),
         )]
         engine: Option<String>,
+
+        /// Print one JSON object: text, duration_ms, engine and timing_source
+        #[arg(
+            long,
+            long_help = "Print one JSON object on stdout instead of the progress lines and \
+                         the transcript: {\"text\", \"duration_ms\", \"engine\", \
+                         \"timing_source\"} (and \"words\" with --words). Progress goes to \
+                         stderr. timing_source says where word times come from: \"tdt\" \
+                         (Parakeet TDT decoder frames and durations), \"rnnt\" (transducer \
+                         decoder frames), \"whisper\" (Whisper segments) or \"estimated\" \
+                         (spread over the audio by word length). \
+                         \"text\" has the [text] pipeline applied (replacements, spoken \
+                         punctuation); words are as recognized."
+        )]
+        json: bool,
+
+        /// With --json: add "words", each {"word", "start_ms", "end_ms"}
+        #[arg(long, requires = "json")]
+        words: bool,
+
+        /// Never hand the file to a running daemon; always load the model here
+        #[arg(long)]
+        no_daemon: bool,
     },
 
     /// Internal: Worker process for GPU-isolated transcription

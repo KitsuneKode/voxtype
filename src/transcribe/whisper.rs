@@ -502,6 +502,19 @@ impl Transcriber for WhisperTranscriber {
         Ok(segments)
     }
 
+    /// Whisper times segments, not words: each segment's words are spread
+    /// within it.
+    fn transcribe_words(
+        &self,
+        samples: &[f32],
+    ) -> Result<super::words::WordTranscript, TranscribeError> {
+        let segments = self.transcribe_timed(samples)?;
+        Ok(super::words::WordTranscript::from_segments(
+            &segments,
+            samples.len(),
+        ))
+    }
+
     fn last_detected_language(&self) -> Option<String> {
         self.last_language.lock().ok().and_then(|g| g.clone())
     }

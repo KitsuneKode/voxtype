@@ -127,7 +127,13 @@ pub(crate) async fn dispatch(
             menubar::run(state_file);
         }
 
-        Commands::Transcribe { file, engine } => {
+        Commands::Transcribe {
+            file,
+            engine,
+            json,
+            words,
+            no_daemon,
+        } => {
             if let Some(engine_name) = engine {
                 match engine_name.parse::<config::TranscriptionEngine>() {
                     Ok(e) => config.engine = e,
@@ -141,7 +147,14 @@ pub(crate) async fn dispatch(
                     }
                 }
             }
-            transcribe_file(&config, &file)?;
+            let options = super::transcribe_file::Options {
+                json,
+                words,
+                // A --model names a model the daemon may not hold; --engine
+                // is checked by the daemon itself.
+                use_daemon: !no_daemon && top_level_model.is_none(),
+            };
+            transcribe_file(&config, &file, options)?;
         }
 
         Commands::TranscribeWorker {

@@ -8,6 +8,7 @@
 //! - TDT (Token-Duration-Transducer): recommended, proper punctuation and word boundaries
 
 use super::lines::{lines_from_words, TimedWord};
+use super::words::{self, FrameToken, TimingSource, Word, WordTranscript};
 use super::{TimedSegment, Transcriber};
 use crate::config::{ParakeetConfig, ParakeetModelType};
 use crate::error::TranscribeError;
@@ -194,6 +195,78 @@ impl Transcriber for ParakeetTranscriber {
         );
         Ok(lines)
     }
+
+    /// Words timed by the TDT decoder: the frame each token was emitted on
+    /// and the frames its duration head gave it. Audio past the model's
+    /// window is decoded in the same overlapping windows as `transcribe`,
+    /// each word kept from the window that heard all of it. CTC has no such
+    /// timing; its words are estimated.
+    fn transcribe_words(&self, samples: &[f32]) -> Result<WordTranscript, TranscribeError> {
+        let ParakeetModel::Tdt(model) = &self.model else {
+            let text = self.transcribe(samples)?;
+            return Ok(WordTranscript::estimated(text, samples.len()));
+        };
+        if samples.is_empty() {
+            return Err(TranscribeError::AudioFormat(
+                "Empty audio buffer".to_string(),
+            ));
+        }
+        let started = std::time::Instant::now();
+        let (text, found) = if self.max_window > 0 && samples.len() > self.max_window {
+            let spans = crate::transcribe::window::windows(
+                samples.len(),
+                self.max_window,
+                self.window_overlap,
+            );
+            let mut timed = Vec::with_capacity(spans.len());
+            for (start, end) in spans {
+                let (_, found) = tdt_words(model, &samples[start..end], words::sample_ms(start))?;
+                timed.push((start, end, found));
+            }
+            let found = words::stitch_windows(timed);
+            (words::join(&found), found)
+        } else {
+            tdt_words(model, samples, 0)?
+        };
+        super::log_transcription("Parakeet TDT word-timed transcription", started, &text);
+        Ok(WordTranscript {
+            text,
+            words: words::settle(found, words::duration_ms(samples.len())),
+            timing_source: TimingSource::Tdt,
+        })
+    }
+}
+
+/// One TDT pass over audio that fits the model: its text, and its words
+/// placed `offset_ms` into the recording.
+fn tdt_words(
+    model: &Mutex<ParakeetTDT>,
+    samples: &[f32],
+    offset_ms: u64,
+) -> Result<(String, Vec<Word>), TranscribeError> {
+    let decoded = model
+        .lock()
+        .map_err(|e| {
+            TranscribeError::InferenceFailed(format!("Failed to lock Parakeet mutex: {}", e))
+        })?
+        .transcribe_frames(samples.to_vec(), SAMPLE_RATE as u32, 1)
+        .map_err(|e| {
+            TranscribeError::InferenceFailed(format!("Parakeet TDT inference failed: {}", e))
+        })?;
+    let tokens: Vec<FrameToken> = decoded
+        .tokens
+        .into_iter()
+        .map(|t| FrameToken {
+            text: t.text,
+            frame: t.frame,
+            duration: t.duration,
+        })
+        .collect();
+    let frame_ms = f64::from(decoded.frame_secs) * 1000.0;
+    Ok((
+        decoded.text,
+        words::words_from_frames(&tokens, frame_ms, offset_ms),
+    ))
 }
 
 impl ParakeetTranscriber {

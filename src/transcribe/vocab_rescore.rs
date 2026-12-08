@@ -541,6 +541,38 @@ pub fn rescore(
     Some((out, accepted))
 }
 
+/// A rescored decode as `(id, frame)`: tokens outside the `accepted`
+/// replacements keep their frames, and a replacement's pieces (`encode` of
+/// its term, as [`rescore`] spelled it) are spread over the frames of the
+/// tokens it replaced, so word timings stay anchored to what was heard.
+pub fn with_frames(
+    tokens: &[(usize, usize)],
+    accepted: &[Replacement],
+    encode: impl Fn(&str) -> Vec<usize>,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    for r in accepted {
+        if r.tokens.start < at || r.tokens.end > tokens.len() || r.tokens.is_empty() {
+            continue;
+        }
+        out.extend_from_slice(&tokens[at..r.tokens.start]);
+        let first = tokens[r.tokens.start].1;
+        let last = tokens[r.tokens.end - 1].1.max(first);
+        let pieces = encode(&r.term);
+        let steps = pieces.len().saturating_sub(1).max(1);
+        out.extend(
+            pieces
+                .into_iter()
+                .enumerate()
+                .map(|(k, id)| (id, first + (last - first) * k / steps)),
+        );
+        at = r.tokens.end;
+    }
+    out.extend_from_slice(&tokens[at..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +665,45 @@ mod tests {
             Some((ids, _)) => fake.text(&ids),
             None => fake.text(&tokens.iter().map(|t| t.0).collect::<Vec<_>>()),
         }
+    }
+
+    #[test]
+    fn rescored_ids_keep_frames_anchored_to_the_heard_span() {
+        let terms = parse_terms("Hyprland", "", &[]);
+        let names: Vec<&str> = terms.iter().map(|t| t.text.as_str()).collect();
+        let mut fake = Fake::new(&[("hyper land", -3.0), ("Hyprland", -4.0)]);
+        // "on hyper land today", on frames 0, 3, 7, 12.
+        let tokens: Vec<(usize, usize)> = fake
+            .decode("on hyper land today", &names)
+            .into_iter()
+            .zip([0, 3, 7, 12])
+            .map(|((id, _), frame)| (id, frame))
+            .collect();
+        let (ids, accepted) =
+            rescore(&tokens, 14, &terms, 2.5, &fake).expect("the term replaces the span");
+        assert_eq!(fake.text(&ids), "on Hyprland today");
+        let framed = with_frames(&tokens, &accepted, |t| fake.encode(t));
+        assert_eq!(framed.iter().map(|t| t.0).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            framed.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![0, 3, 12]
+        );
+        assert_eq!(with_frames(&tokens, &[], |t| fake.encode(t)), tokens);
+    }
+
+    #[test]
+    fn a_replacement_of_several_pieces_spreads_over_the_span_it_replaced() {
+        let tokens = [(1, 0), (2, 4), (3, 6), (4, 10), (5, 15)];
+        let accepted = [Replacement {
+            tokens: 1..4,
+            term: "x".into(),
+            margin: 1.0,
+        }];
+        let framed = with_frames(&tokens, &accepted, |_| vec![7, 8, 9, 10, 11]);
+        assert_eq!(
+            framed,
+            vec![(1, 0), (7, 4), (8, 5), (9, 7), (10, 8), (11, 10), (5, 15)]
+        );
     }
 
     #[test]

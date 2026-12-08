@@ -281,6 +281,14 @@ impl Transcriber for SlidingWindowStreamingTranscriber {
         self.base.transcribe_timed(samples)
     }
 
+    fn transcribe_words(
+        &self,
+        samples: &[f32],
+    ) -> Result<super::words::WordTranscript, TranscribeError> {
+        self.clear_stream_measurements();
+        self.base.transcribe_words(samples)
+    }
+
     fn short_clips_are_cheap(&self) -> bool {
         self.base.short_clips_are_cheap()
     }
