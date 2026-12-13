@@ -749,8 +749,8 @@ fn rnnt_log_likelihood<'a>(
             alpha[u] = log_add(alpha[u], emit);
         }
         if t + 1 < time {
-            for u in 0..=u_len {
-                alpha[u] += log_softmax(logits(t, u), blank);
+            for (u, arrival) in alpha.iter_mut().enumerate() {
+                *arrival += log_softmax(logits(t, u), blank);
             }
         }
     }
