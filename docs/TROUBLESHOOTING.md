@@ -1973,6 +1973,19 @@ model = "tiny.en"
 
 **Solution:** Use a smaller model if RAM is limited.
 
+### Parakeet memory stays high between recordings
+
+On the Kitsune fork, check `voxtype config get parakeet.idle_unload_secs`.
+The default, `0`, keeps the model loaded. A positive value keeps it warm
+between nearby recordings and unloads it after that many idle seconds.
+The next recording buffers audio while the model loads.
+
+After the log says `Unloading idle transcription model`, the daemon drops
+both its own reference and the one it shares with queued recordings before
+asking glibc to return free heap pages. A file transcription already using
+the model can finish. Check memory again after it does. GPU runtime mappings
+can stay resident even after the model is gone.
+
 ### Hotkey lag / delayed recording start
 
 **Cause:** System load or evdev latency.

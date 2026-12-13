@@ -2428,10 +2428,8 @@ impl Daemon {
             "Unloading idle transcription model after {}s of inactivity",
             timeout
         );
-        self.transcriber_preloaded = None;
-        self.transcriber_last_used = None;
         self.override_cache = None;
-        release_freed_memory();
+        self.unload_preloaded_model();
         true
     }
 
@@ -2793,9 +2791,8 @@ impl Daemon {
         if let Some(task) = self.whisper_prepare_task.take() {
             task.abort();
         }
-        self.transcriber_preloaded = None;
-        self.transcriber_last_used = None;
         self.override_cache = None;
+        self.unload_preloaded_model();
         self.config = next;
         self.model_manager = (self.config.engine == crate::config::TranscriptionEngine::Whisper)
             .then(|| ModelManager::new(&self.config.whisper, self.config_path.clone()));
@@ -4356,6 +4353,19 @@ impl Daemon {
         }
     }
 
+    fn unload_preloaded_model(&mut self) {
+        // Unpublish before trimming, but keep the last local reference until
+        // after the intake mutex is unlocked. Existing readers own their Arcs.
+        let model = self.transcriber_preloaded.take();
+        self.share_preloaded_model();
+        self.transcriber_last_used = None;
+        self.preloaded_on_cpu = false;
+        if model.is_some() {
+            drop(model);
+            release_freed_memory();
+        }
+    }
+
     /// Keep the intake's copy of `transcriber_preloaded` current.
     fn share_preloaded_model(&self) {
         let mut shared = self
@@ -4512,10 +4522,9 @@ impl Daemon {
     /// A model loaded on the CPU for a take the GPU could not serve is
     /// dropped once that take is over, so the next take tries the GPU again.
     fn drop_cpu_fallback(&mut self) {
-        if std::mem::take(&mut self.preloaded_on_cpu) {
+        if self.preloaded_on_cpu {
             tracing::info!("Dropping the model loaded on the CPU; the next take loads on the GPU");
-            self.transcriber_preloaded = None;
-            self.transcriber_last_used = None;
+            self.unload_preloaded_model();
         }
     }
 
@@ -9370,7 +9379,8 @@ impl Daemon {
                     // instance there has to be discarded the same way;
                     // get_transcriber_for_recording re-creates it on the
                     // next recording.
-                    if self.transcriber_preloaded.take().is_some() {
+                    if self.transcriber_preloaded.is_some() {
+                        self.unload_preloaded_model();
                         tracing::warn!(
                             "Dropped the preloaded transcriber after the panic; \
                              the next recording will re-create it"
@@ -13520,6 +13530,8 @@ while True:
         let mut daemon = parakeet_daemon(false);
         daemon.config.parakeet.as_mut().unwrap().idle_unload_secs = 60;
         daemon.transcriber_preloaded = Some(Arc::new(FixedTranscriber("ok")));
+        daemon.share_preloaded_model();
+        let model = Arc::downgrade(daemon.transcriber_preloaded.as_ref().unwrap());
         daemon.transcriber_last_used = Some(std::time::Instant::now() - Duration::from_secs(30));
 
         // Still warm: not evicted yet.
@@ -13534,11 +13546,27 @@ while True:
         };
         assert!(!daemon.maybe_evict_idle_preloaded(&recording));
         assert!(daemon.transcriber_preloaded.is_some());
+        assert!(daemon.preloaded_shared.lock().unwrap().is_some());
 
         // Past timeout and idle: evicted cleanly.
         assert!(daemon.maybe_evict_idle_preloaded(&State::Idle));
         assert!(daemon.transcriber_preloaded.is_none());
         assert!(daemon.transcriber_last_used.is_none());
+        assert!(model.upgrade().is_none(), "no extra event-loop tick needed");
+    }
+
+    #[test]
+    fn language_change_unpublishes_but_does_not_invalidate_an_existing_reader() {
+        let mut daemon = parakeet_daemon(false);
+        daemon.transcriber_preloaded = Some(Arc::new(FixedTranscriber("ok")));
+        daemon.share_preloaded_model();
+        let reader = daemon.preloaded_shared.lock().unwrap().clone().unwrap();
+        daemon.pending_language = Some(daemon.config.clone());
+        assert!(!daemon.apply_pending_language(false));
+        assert!(daemon.preloaded_shared.lock().unwrap().is_some());
+        assert!(daemon.apply_pending_language(true));
+        assert!(daemon.preloaded_shared.lock().unwrap().is_none());
+        assert_eq!(Arc::strong_count(&reader), 1);
     }
 
     #[test]
