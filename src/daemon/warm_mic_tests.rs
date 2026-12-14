@@ -701,6 +701,51 @@ async fn media_is_restored_without_a_fade_on_exit() {
     assert_eq!(writes.last().unwrap(), "set-sink-input-volume 7 20000");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pipewire_duck_uses_one_temporary_fade_per_direction() {
+    const NAME: &str =
+        "daemon::tests::history_contracts::pipewire_duck_uses_one_temporary_fade_per_direction";
+    if !enter_private_case(NAME) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path();
+    crate::test_support::write_script(
+        &bin.join("pactl"),
+        r#"#!/bin/sh
+case "$*" in
+    '-f json list clients') echo '[]' ;;
+    '-f json list sink-inputs')
+        echo '[{"index":155,"properties":{"object.id":"42","object.serial":"155"},"volume":{"mono":{"value_percent":"80%"}}}]' ;;
+    *) echo "$*" >> "$HOME/writes" ;;
+esac
+"#,
+    );
+    crate::test_support::write_script(
+        &bin.join("wpexec"),
+        r#"#!/bin/sh
+test -s "$1" || exit 1
+echo "$2" >> "$HOME/fades"
+"#,
+    );
+    std::env::set_var("PATH", bin);
+    std::env::set_var("HOME", bin);
+    let (streams, task) = crate::audio::media::duck_playing_audio(25, 150, &[]).await;
+    task.unwrap().await.unwrap();
+    crate::audio::media::restore_ducked_audio(streams, 25, 150).await;
+    let fades: Vec<serde_json::Value> = std::fs::read_to_string(bin.join("fades"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(fades.len(), 2);
+    assert_eq!(fades[0]["nodes"], serde_json::json!([[42, 155, ["80%"]]]));
+    assert_eq!(fades[0]["to"], 25);
+    assert_eq!(fades[1]["to"], 100);
+    assert!(!bin.join("writes").exists());
+}
+
 /// A batch take too short to transcribe goes from recording straight back to
 /// idle; only a take that will be transcribed says so.
 #[tokio::test]

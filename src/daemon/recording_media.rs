@@ -58,6 +58,7 @@ impl Media {
                     let _ = task.await;
                 } else {
                     task.abort();
+                    let _ = task.await;
                 }
             }
             if let Some(task) = state.resume.take() {
@@ -123,19 +124,20 @@ impl MediaState {
     /// Restore any audio streams that were ducked at recording start
     fn restore_ducked_media_streams(&mut self) {
         if !self.ducked_media_streams.is_empty() {
-            // Abort rather than await a fade still on its way down: this path
-            // is synchronous, and the restore we are about to spawn ends by
-            // writing the stored originals, so an interrupted duck ramp is
-            // corrected either way.
-            if let Some(task) = self.media_fade_task.take() {
+            let fading = self.media_fade_task.take();
+            if let Some(task) = &fading {
                 task.abort();
             }
             let streams = std::mem::take(&mut self.ducked_media_streams);
-            self.media_fade_task = Some(tokio::spawn(audio::media::restore_ducked_audio(
-                streams,
-                self.config.duck_media_volume_percent,
-                self.config.duck_media_fade_ms,
-            )));
+            let ducked = self.config.duck_media_volume_percent;
+            let fade_ms = self.config.duck_media_fade_ms;
+            self.media_fade_task = Some(tokio::spawn(async move {
+                // Drop the old helper before a short take starts fading back up.
+                if let Some(task) = fading {
+                    let _ = task.await;
+                }
+                audio::media::restore_ducked_audio(streams, ducked, fade_ms).await;
+            }));
         }
     }
 

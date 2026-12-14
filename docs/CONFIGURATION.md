@@ -684,6 +684,12 @@ When `true`, lowers active media stream volume when recording starts and restore
 
 Use this as an alternative to `pause_media` when you want music or video to keep playing quietly during push-to-talk.
 
+On PipeWire, install WirePlumber's `wpexec` alongside `pactl`. Voxtype changes
+only the temporary software gain on the original playback stream. Closing a
+tab during dictation cannot save that gain as the app's next volume. If the
+helper is unavailable, Voxtype skips the fade rather than changing the saved
+mixer volume. Classic PulseAudio still uses `pactl` for the fade.
+
 ```toml
 [audio]
 duck_media = true

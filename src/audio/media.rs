@@ -26,6 +26,7 @@
 #[derive(Debug, Clone)]
 pub struct DuckedMediaStream {
     index: u32,
+    pipewire: Option<(u32, u64)>,
     volumes: Vec<String>,
     /// Lowercase identities of the app behind the stream (process binary,
     /// application name): how a stream the app re-creates is recognized.
@@ -38,6 +39,7 @@ impl DuckedMediaStream {
     pub(crate) fn recorded(index: u32, volumes: &[&str]) -> Self {
         Self {
             index,
+            pipewire: None,
             volumes: volumes.iter().map(|v| v.to_string()).collect(),
             app: Vec::new(),
         }
@@ -48,6 +50,8 @@ impl DuckedMediaStream {
 mod imp {
     use super::DuckedMediaStream;
     use serde_json::Value;
+    use std::io::{Seek, Write};
+    use std::time::Duration;
     use tokio::process::Command;
     use tokio::task::JoinHandle;
     use tracing::{debug, warn};
@@ -218,6 +222,40 @@ mod imp {
         }
     }
 
+    // PipeWire recycles node IDs. Bind by both ID and serial, and never
+    // fall back to a persistent mixer write if the helper or node is gone.
+    async fn fade_pipewire(streams: &[DuckedMediaStream], to: u8, fade_ms: u32) {
+        if streams.is_empty() {
+            return;
+        }
+        let nodes: Vec<_> = streams
+            .iter()
+            .filter_map(|s| s.pipewire.map(|(id, serial)| (id, serial, &s.volumes)))
+            .collect();
+        let args = serde_json::json!({
+            "nodes": nodes, "to": to, "duration": fade_ms,
+        });
+        let run = async {
+            // wpexec requires a regular file. Keep the embedded script anonymous.
+            let mut script = tempfile::tempfile()?;
+            script.write_all(include_bytes!("duck.lua"))?;
+            script.rewind()?;
+            Command::new("wpexec")
+                .kill_on_drop(true)
+                .arg("/dev/stdin")
+                .arg(args.to_string())
+                .stdin(script)
+                .status()
+                .await
+        };
+        match tokio::time::timeout(Duration::from_millis(u64::from(fade_ms) + 1000), run).await {
+            Ok(Ok(status)) if status.success() => {}
+            Ok(Ok(status)) => warn!("PipeWire media fade failed: {status}"),
+            Ok(Err(e)) => warn!("PipeWire media ducking requires WirePlumber's wpexec: {e}"),
+            Err(_) => warn!("PipeWire media fade timed out"),
+        }
+    }
+
     /// Lower active sink-input volumes and return their original volumes.
     ///
     /// This intentionally does not use MPRIS transport controls. It can be
@@ -263,10 +301,15 @@ mod imp {
         }
 
         let factor = volume_percent.min(150);
-        let fading = streams.clone();
+        let (native, fading): (Vec<_>, Vec<_>) =
+            streams.iter().cloned().partition(|s| s.pipewire.is_some());
         let handle = tokio::spawn(async move {
-            ramp_streams(&fading, 100, factor, fade_ms).await;
-            apply_volumes(&fading, factor).await;
+            tokio::join!(fade_pipewire(&native, factor, fade_ms), async {
+                if !fading.is_empty() {
+                    ramp_streams(&fading, 100, factor, fade_ms).await;
+                    apply_volumes(&fading, factor).await;
+                }
+            });
         });
 
         (streams, Some(handle))
@@ -274,6 +317,19 @@ mod imp {
 
     /// Restore stream volumes captured by `duck_playing_audio`.
     pub async fn restore_ducked_audio(
+        streams: Vec<DuckedMediaStream>,
+        ducked_percent: u8,
+        fade_ms: u32,
+    ) {
+        let (native, pulse): (Vec<_>, Vec<_>) =
+            streams.into_iter().partition(|s| s.pipewire.is_some());
+        tokio::join!(
+            fade_pipewire(&native, 100, fade_ms),
+            restore_pulse_audio(pulse, ducked_percent, fade_ms)
+        );
+    }
+
+    async fn restore_pulse_audio(
         streams: Vec<DuckedMediaStream>,
         ducked_percent: u8,
         fade_ms: u32,
@@ -346,7 +402,9 @@ mod imp {
             }
             let fresh: Vec<&DuckedMediaStream> = current
                 .iter()
-                .filter(|c| !known.contains(&c.index) && !fixed.contains(&c.index))
+                .filter(|c| {
+                    c.pipewire.is_none() && !known.contains(&c.index) && !fixed.contains(&c.index)
+                })
                 .collect();
             for stream in fresh {
                 // Same app and at that stream's ducked level: two streams of
@@ -508,38 +566,53 @@ mod imp {
                             .and_then(Value::as_bool)
                             .unwrap_or(false))
             })
-            .filter(|stream| {
-                let own = is_voxtype_stream(stream, clients, own_pid);
-                if own {
-                    debug!(
-                        stream = ?stream.get("index"),
-                        "Leaving voxtype's own audio stream out of media ducking"
-                    );
-                }
-                !own
-            })
             .filter_map(|stream| {
                 let index = value_as_u32(stream.get("index")?)?;
-                let prop = |k: &str| {
-                    stream
-                        .get("properties")
-                        .and_then(|p| p.get(k))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                };
+                let sources = [Some(stream), stream_client(stream, clients)];
+                let properties = sources
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| o.get("properties"));
+                if properties.clone().any(|p| owned_by_voxtype(p, own_pid)) {
+                    debug!(
+                        stream = index,
+                        "Leaving voxtype's own audio stream out of media ducking"
+                    );
+                    return None;
+                }
                 let volumes = stream_volumes(stream);
                 if volumes.is_empty() {
                     return None;
                 }
-                let mut app: Vec<String> =
-                    [prop("application.process.binary"), prop("application.name")]
-                        .into_iter()
-                        .map(app_key)
-                        .filter(|a| !a.is_empty())
-                        .collect();
+                let mut app: Vec<String> = properties
+                    .flat_map(|p| {
+                        [
+                            p.get("application.process.binary"),
+                            p.get("application.name"),
+                        ]
+                    })
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(app_key)
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                app.sort_unstable();
                 app.dedup();
+                let props = stream.get("properties");
+                let pipewire = match props.and_then(|p| p.get("object.serial")) {
+                    Some(serial) => {
+                        let id = value_as_u32(props?.get("object.id")?)?;
+                        Some((
+                            id,
+                            serial.as_u64().or_else(|| serial.as_str()?.parse().ok())?,
+                        ))
+                    }
+                    None if props.is_some_and(|p| p.get("object.id").is_some()) => return None,
+                    None => None,
+                };
                 Some(DuckedMediaStream {
                     index,
+                    pipewire,
                     volumes,
                     app,
                 })
@@ -547,7 +620,7 @@ mod imp {
             .collect()
     }
 
-    /// Whether a sink input is played by voxtype itself.
+    /// Find the client carrying a sink input's application identity.
     ///
     /// The daemon's cue sounds go out through a stream it keeps open, so that
     /// stream is active when recording starts and used to be ducked with the
@@ -560,8 +633,8 @@ mod imp {
     /// `application.process.id`, only the binary's name inside
     /// `application.name` and `node.name`. The process id and binary are on
     /// the client the stream's `client` field points at, so both are checked.
-    fn is_voxtype_stream(stream: &Value, clients: &Value, own_pid: u32) -> bool {
-        let client = stream
+    fn stream_client<'a>(stream: &Value, clients: &'a Value) -> Option<&'a Value> {
+        stream
             .get("client")
             .and_then(value_as_u32)
             .and_then(|index| {
@@ -569,13 +642,7 @@ mod imp {
                     .as_array()?
                     .iter()
                     .find(|client| client.get("index").and_then(value_as_u32) == Some(index))
-            });
-
-        [Some(stream), client]
-            .into_iter()
-            .flatten()
-            .filter_map(|object| object.get("properties"))
-            .any(|properties| owned_by_voxtype(properties, own_pid))
+            })
     }
 
     /// Whether a stream's or client's properties name this process or a
@@ -618,17 +685,25 @@ mod imp {
         let Some(volume) = stream.get("volume").and_then(Value::as_object) else {
             return Vec::new();
         };
-        let mut channels: Vec<_> = volume.iter().collect();
-        channels.sort_by(|a, b| a.0.cmp(b.0));
+        let channels: Vec<_> = match stream.get("channel_map").and_then(Value::as_str) {
+            Some(map) if !map.is_empty() => map.split(',').map(str::trim).collect(),
+            _ if volume.len() <= 2 => volume.keys().map(String::as_str).collect(),
+            _ => return Vec::new(),
+        };
+        if channels.len() != volume.len() {
+            return Vec::new();
+        }
         channels
             .into_iter()
-            .filter_map(|(_, channel)| {
-                channel
+            .map(|name| {
+                volume
+                    .get(name)?
                     .get("value_percent")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
     }
 
     /// Scale each channel's `value_percent` so the stream keeps
@@ -918,6 +993,47 @@ mod imp {
             }]);
 
             assert_eq!(ducked_indexes(&streams, &Value::Null, 1), vec![3]);
+        }
+
+        #[test]
+        fn stream_follows_playback_order_and_recognizes_a_paused_client() {
+            let clients =
+                serde_json::json!([{"index":6,"properties":{"application.process.binary":"mpv"}}]);
+            let mut stream = sink_input(7, "6", serde_json::json!({}));
+            stream["channel_map"] = serde_json::json!("front-left,front-right,front-center");
+            stream["volume"] = serde_json::json!({
+                "front-center":{"value_percent":"30%"},
+                "front-left":{"value_percent":"40%"},
+                "front-right":{"value_percent":"50%"}
+            });
+            let parsed = parse_sink_inputs(&serde_json::json!([stream]), &clients, 1, false);
+            assert!(same_app(&parsed[0].app, &["mpv".into()]));
+            assert_eq!(parsed[0].volumes, ["40%", "50%", "30%"]);
+            stream["channel_map"] = serde_json::json!("front-left,front-right,rear-left");
+            assert!(stream_volumes(&stream).is_empty());
+        }
+
+        #[test]
+        fn pipewire_requires_a_complete_identity_and_never_uses_a_pulse_index_as_a_node() {
+            let stream = |properties: Value| {
+                serde_json::json!({
+                    "index": 155, "properties": properties,
+                    "volume": { "mono": { "value_percent": "63%" } }
+                })
+            };
+            let inputs = Value::Array(vec![
+                stream(serde_json::json!({"object.id":"42", "object.serial":"155"})),
+                stream(serde_json::json!({"object.id":42, "object.serial":200})),
+                stream(serde_json::json!({"object.id":42})),
+                stream(serde_json::json!({"object.serial":155})),
+                stream(serde_json::json!({"object.id":"42", "object.serial":"unknown"})),
+                stream(serde_json::json!({"application.name":"Pulse Player"})),
+            ]);
+            let parsed = parse_sink_inputs(&inputs, &Value::Null, 1, false);
+            assert_eq!(
+                parsed.iter().map(|s| s.pipewire).collect::<Vec<_>>(),
+                [Some((42, 155)), Some((42, 200)), None]
+            );
         }
 
         #[test]

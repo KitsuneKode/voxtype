@@ -640,6 +640,14 @@ If the module is loaded and ydotoold still cannot open `/dev/uinput`, give it wr
 
 ## Audio Problems
 
+### One app stays quiet after dictation
+
+Older builds could leave a low per-app volume saved when a playback stream
+closed during ducking. Lower your output volume first, then play the app
+and adjust its playback slider in the mixer to a comfortable level. Voxtype
+does not reset saved levels automatically. On PipeWire, check that `wpexec`
+and `pactl` are installed for temporary ducking.
+
 ### "Voxtype: microphone not found" or "could not open the microphone" notification
 
 The daemon posts this notification when you start a recording and the microphone can't be opened. It appears once per distinct failure (again after five minutes if the failure persists), so pressing the hotkey repeatedly doesn't stack notifications. The full error is in the log (`journalctl --user -u voxtype`, or `journalctl _SYSTEMD_USER_UNIT=voxtype.service` when [the user journal has no voxtype entries](#the-user-journal-has-no-voxtype-entries)).

@@ -2389,11 +2389,11 @@ mod tests {
         let mut text = String::new();
         let mut step = 0u64;
         let mut bytes = 20;
-        while bytes <= 3800 || step % 8 != 0 {
+        while bytes <= 3800 || !step.is_multiple_of(8) {
             let now = t0 + Duration::from_millis(40 * step);
             ime.at(now);
             let mut requests = Vec::new();
-            if step % 8 == 0 && bytes <= 3800 {
+            if step.is_multiple_of(8) && bytes <= 3800 {
                 text = take_of(bytes);
                 bytes += 18;
                 requests.extend(ime.set_at(&text));

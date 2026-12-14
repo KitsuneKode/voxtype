@@ -1048,6 +1048,8 @@ max_duration_secs = 60
 
 # Optional media behavior while recording
 # pause_media pauses MPRIS players; duck_media lowers active stream volume
+# PipeWire ducking needs pactl and WirePlumber's wpexec. The mixer keeps
+# showing the normal level; only the current stream is temporarily quieter.
 # pause_media = false
 # duck_media = false
 # duck_media_volume_percent = 70

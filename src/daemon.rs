@@ -1693,6 +1693,7 @@ type FinalPassTask = tokio::task::JoinHandle<(
 type TranscriberLoadTask = tokio::task::JoinHandle<
     std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
 >;
+type TranscriberLoadResult = <TranscriberLoadTask as std::future::Future>::Output;
 
 /// In-flight on-demand load of the streaming transcriber after `idle_unload_secs`
 /// evicted it. Audio capture is already running and buffering into `samples_rx`
@@ -2743,7 +2744,9 @@ impl Daemon {
     }
 
     async fn suppress_recording_media(&mut self) {
-        self.media_lease = self.media.acquire(&self.config.audio).await;
+        if self.media_lease.is_none() {
+            self.media_lease = self.media.acquire(&self.config.audio).await;
+        }
     }
     fn restore_recording_media(&mut self) {
         self.media_lease.take();
@@ -3448,10 +3451,7 @@ impl Daemon {
     async fn complete_streaming_load(
         &mut self,
         mut pending: PendingStreamingLoad,
-        loaded: std::result::Result<
-            std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
-            tokio::task::JoinError,
-        >,
+        loaded: TranscriberLoadResult,
         state: &mut State,
         audio_capture: &mut Option<Box<dyn AudioCapture>>,
         streaming_handle: &mut Option<StreamHandle>,
@@ -13583,13 +13583,7 @@ while True:
     fn failed_streaming_load(
         attempt: usize,
         on_cpu: bool,
-    ) -> (
-        PendingStreamingLoad,
-        std::result::Result<
-            std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
-            tokio::task::JoinError,
-        >,
-    ) {
+    ) -> (PendingStreamingLoad, TranscriberLoadResult) {
         let (_tx, rx) = tokio::sync::mpsc::channel::<Vec<f32>>(8);
         let task = tokio::spawn(async {
             Err::<Arc<dyn Transcriber>, _>(crate::error::TranscribeError::InitFailed(
