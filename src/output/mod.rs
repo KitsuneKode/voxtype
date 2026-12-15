@@ -339,6 +339,41 @@ pub trait TextOutput: Send + Sync {
 
     /// Human-readable name for logging
     fn name(&self) -> &'static str;
+
+    /// Whether the app read what the last successful [`Self::output`]
+    /// pasted. Only a paste served from the daemon's own clipboard can tell.
+    fn landing(&self) -> Landing {
+        Landing::Unchecked
+    }
+}
+
+/// What a delivery could see of the text reaching the app. A keystroke tool
+/// exiting cleanly says only that the keys were sent: a paste lands only if
+/// the focused app then reads the clipboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Landing {
+    /// Nothing could see it (typed text, or a clipboard held by wl-copy).
+    #[default]
+    Unchecked,
+    /// The app read the paste from the clipboard after the paste key.
+    Read,
+    /// No app read the clipboard after the paste key: the text did not go
+    /// in, and it is on the clipboard.
+    NotRead,
+    /// Another copy replaced the paste before anything read it.
+    Replaced,
+}
+
+impl Landing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Read => "read",
+            Self::NotRead => "not_read",
+            Self::Replaced => "replaced",
+        }
+    }
 }
 
 /// Default driver order for type mode. New drivers (xdotool) are opt-in
@@ -772,6 +807,8 @@ pub struct Delivered {
     /// The text the method was given: the caller's, after the changes this
     /// module makes for the keyboard tools.
     pub text: String,
+    /// What the method saw of the app taking the text.
+    pub landing: Landing,
 }
 
 /// [`output_with_fallback`], also saying which method delivered the text.

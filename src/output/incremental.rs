@@ -207,6 +207,7 @@ impl<'a> IncrementalOutput<'a> {
                 driver: driver.to_string(),
                 fell_back,
                 text,
+                landing: super::Landing::Unchecked,
             }
         })
     }

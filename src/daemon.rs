@@ -9240,6 +9240,26 @@ impl Daemon {
                             Err(_) => (Driver::Failed, false),
                         };
                         self.note_delivery(driver, fell_back, window_closed, came_from.is_some());
+                        let landing = delivery
+                            .as_ref()
+                            .map_or(output::Landing::Unchecked, |d| d.landing);
+                        self.note_take_counts(|c| c.landing = Some(landing));
+                        tracing::info!(
+                            driver = ?driver,
+                            landing = landing.as_str(),
+                            fell_back,
+                            visited = came_from.is_some(),
+                            target = ?self.take.as_ref().and_then(TakeIdentity::target_checked),
+                            chars = final_text.chars().count(),
+                            "Delivery: {}",
+                            match (&delivery, landing) {
+                                (Err(_), _) => "failed",
+                                (Ok(_), output::Landing::NotRead) => "pasted, but no app read it; left on the clipboard",
+                                (Ok(_), output::Landing::Read) => "pasted and read by the app",
+                                (Ok(_), output::Landing::Replaced) => "pasted; another copy replaced it before a read",
+                                (Ok(_), output::Landing::Unchecked) => "sent (not seen landing)",
+                            }
+                        );
                     }
                     {
                         use crate::history::{Outcome, OutputInfo};
@@ -9295,10 +9315,13 @@ impl Daemon {
                                 osd::session::OutcomeKind::WindowClosed,
                                 final_text.chars().count(),
                             );
-                        } else if self.take.is_some()
+                        } else if (self.take.is_some()
                             && delivery
                                 .as_ref()
-                                .is_ok_and(|d| d.driver.starts_with("clipboard"))
+                                .is_ok_and(|d| d.driver.starts_with("clipboard")))
+                            || delivery
+                                .as_ref()
+                                .is_ok_and(|d| d.landing == output::Landing::NotRead)
                         {
                             self.publish_osd_outcome(
                                 osd::session::OutcomeKind::ClipboardOnly,
@@ -13083,6 +13106,103 @@ while True:
         }
         fn name(&self) -> &'static str {
             "clipboard"
+        }
+    }
+
+    /// Pastes the take and says what it saw of the app reading it.
+    struct PasteSeen(crate::output::Landing);
+
+    #[async_trait::async_trait]
+    impl TextOutput for PasteSeen {
+        async fn output(&self, _: &str) -> std::result::Result<(), crate::error::OutputError> {
+            Ok(())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "paste (clipboard + keystroke)"
+        }
+        fn landing(&self) -> crate::output::Landing {
+            self.0
+        }
+    }
+
+    /// The paste key went out but no app read the paste: the receipt says
+    /// the text is on the clipboard, not that it was delivered, and the
+    /// take's counts say why. A paste the app read is delivered.
+    #[tokio::test]
+    async fn a_paste_no_app_read_is_reported_on_the_clipboard_not_delivered() {
+        const PROBE: &str = "paste-landing";
+        const NAME: &str =
+            "daemon::tests::a_paste_no_app_read_is_reported_on_the_clipboard_not_delivered";
+        if std::env::var("VOXTYPE_HISTORY_METADATA_PROBE").as_deref() != Ok(PROBE) {
+            let fixture = tempfile::tempdir().unwrap();
+            let runtime = fixture.path().join("runtime");
+            std::fs::create_dir(&runtime).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", fixture.path())
+                .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+                .env("XDG_DATA_HOME", fixture.path().join("data"))
+                .env("XDG_STATE_HOME", fixture.path().join("state"))
+                .env("XDG_RUNTIME_DIR", runtime)
+                .env("TMPDIR", fixture.path())
+                .env("RUST_MIN_STACK", "16777216")
+                .env("VOXTYPE_HISTORY_METADATA_PROBE", PROBE)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        use crate::output::Landing;
+        for (n, landing, outcome) in [
+            (21, Landing::NotRead, "clipboard_only"),
+            (22, Landing::Read, "delivered"),
+            (23, Landing::Unchecked, "delivered"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let mut daemon = history_daemon(fixture.path());
+            daemon.config.engine = crate::config::TranscriptionEngine::Whisper;
+            daemon.config.output.wait_for_modifier_release = false;
+            daemon.config.output.notification.on_transcription = false;
+            let runtime = Config::runtime_dir();
+            let id = n.to_string();
+            let take_dir = runtime.join("takes").join(&id);
+            std::fs::create_dir_all(&take_dir).unwrap();
+            std::fs::write(runtime.join("take_id"), &id).unwrap();
+            daemon.take = crate::output::take::TakeIdentity::capture(&runtime);
+            assert!(daemon.take.is_some());
+            daemon.history_test_output_chain = Some(vec![Box::new(PasteSeen(landing))]);
+            daemon.begin_osd_session(&State::Recording {
+                started_at: std::time::Instant::now(),
+                model_override: None,
+            });
+            let mut state = State::Transcribing { audio: Vec::new() };
+            daemon
+                .handle_transcription_result(&mut state, Ok(Ok("a synthetic take".into())))
+                .await;
+            assert!(state.is_idle());
+            let receipt: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(runtime.join("outcome.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(receipt["outcome"], outcome, "{landing:?}");
+            assert_eq!(receipt["take_id"], id.as_str());
+            let lines = take_outcomes(&take_dir, 1).await;
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["driver"], "paste");
+            assert_eq!(lines[0]["landing"], landing.as_str(), "{landing:?}");
+            let line = lines[0].to_string();
+            assert!(!line.contains("synthetic"), "a word of the take: {line}");
         }
     }
 

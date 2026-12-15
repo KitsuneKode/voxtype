@@ -220,6 +220,9 @@ pub struct TakeCounts {
     pub outcome: Option<Outcome>,
     #[serde(skip)]
     pub delivery: Option<Delivery>,
+    /// Whether the app read a paste (`crate::output::Landing`).
+    #[serde(skip)]
+    pub landing: Option<crate::output::Landing>,
     #[serde(skip)]
     pub stages: Stages,
     /// The take was found private (post-processing marked it).
@@ -297,6 +300,9 @@ pub fn line(id: &str, counts: &TakeCounts, mono_ms: u64) -> String {
             rec["fell_back"] = d.fell_back.into();
             rec["target"] = serde_json::to_value(d.target).unwrap_or_default();
             rec["visited"] = d.visited.into();
+        }
+        if let Some(landing) = counts.landing {
+            rec["landing"] = serde_json::to_value(landing).unwrap_or_default();
         }
         if !counts.stages.is_empty() {
             rec["stages_ms"] = serde_json::to_value(&counts.stages).unwrap_or_default();

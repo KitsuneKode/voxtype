@@ -15,6 +15,8 @@ use wayland_server::{
 };
 
 use crate::output::clipboard_restore::{restore_after_read, RestoreOutcome};
+use crate::output::paste::{before_key_expecting, landing_of};
+use crate::output::Landing;
 
 fn rule(watchers: Option<usize>) -> SettleRule {
     SettleRule {
@@ -720,4 +722,130 @@ impl FakeRef {
     fn events(&self) -> Vec<(Instant, Ev)> {
         self.log.lock().unwrap().clone()
     }
+}
+
+fn waiting(created: Instant, starts_ms: &[u64]) -> Reads {
+    Reads {
+        marks: starts_ms
+            .iter()
+            .map(|&n| ReadMark {
+                started: created + Duration::from_millis(n),
+            })
+            .collect(),
+        cancelled: false,
+        keystroke: None,
+    }
+}
+
+#[test]
+fn the_paste_key_waits_for_the_managers_it_knows_and_no_longer() {
+    let t0 = Instant::now();
+    let (quiet, cap) = (Duration::from_millis(12), Duration::from_millis(40));
+    let step = |reads: &Reads, now: u64, expected| {
+        managers_step(reads, t0, ms(t0, now), expected, quiet, cap)
+    };
+    assert_eq!(step(&waiting(t0, &[2, 3]), 4, Some(2)), None);
+    assert_eq!(step(&waiting(t0, &[2]), 4, Some(2)), Some(ms(t0, 40)));
+    assert_eq!(step(&waiting(t0, &[]), 0, Some(0)), None);
+    assert_eq!(
+        step(&waiting(t0, &[2]), 41, Some(2)),
+        None,
+        "a manager gone is not waited for"
+    );
+    // None known: until a quiet spell after the last read.
+    assert_eq!(step(&waiting(t0, &[5]), 8, None), Some(ms(t0, 17)));
+    assert_eq!(step(&waiting(t0, &[5]), 18, None), None);
+    assert_eq!(step(&waiting(t0, &[]), 3, None), Some(ms(t0, 12)));
+    assert_eq!(step(&waiting(t0, &[30, 35]), 38, None), Some(ms(t0, 40)));
+}
+
+fn held(clipboard: &'static Clipboard, source: &Arc<Source>) -> Option<crate::output::paste::Held> {
+    Some((clipboard, source.clone()))
+}
+
+/// The receipt said "delivered" for pastes that never went in: the key
+/// was sent, nothing more was known. A paste the app reads has landed, and
+/// the managers' reads of the new selection are not taken for the app's.
+#[tokio::test]
+async fn a_paste_has_landed_only_when_the_app_reads_it() {
+    let (clipboard, fake) = start(2);
+    let source = clipboard
+        .copy(b"dictation".to_vec(), "text/plain;charset=utf-8")
+        .await
+        .unwrap();
+    let held = held(clipboard, &source);
+    before_key_expecting(&held, None).await;
+    assert_eq!(
+        source.reads_before_key(),
+        2,
+        "the managers read before the key"
+    );
+    let app = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        fake.app_paste().await
+    };
+    let ((landing, read_ms), pasted) = tokio::join!(landing_of(&held), app);
+    assert_eq!(landing, Landing::Read);
+    assert_eq!(pasted, "dictation");
+    assert!(
+        read_ms.is_some_and(|ms| (50..1000).contains(&ms)),
+        "{read_ms:?}"
+    );
+}
+
+/// The key reached no field (another surface had the keyboard, the field
+/// had lost focus, the chord was dropped): nothing reads the paste, the
+/// managers' reads notwithstanding, and the text is still on the clipboard.
+#[tokio::test]
+async fn a_paste_nothing_reads_is_not_read_and_stays_on_the_clipboard() {
+    let (clipboard, fake) = start(3);
+    let source = clipboard
+        .copy(b"dictation".to_vec(), "text/plain;charset=utf-8")
+        .await
+        .unwrap();
+    let held = held(clipboard, &source);
+    before_key_expecting(&held, None).await;
+    let started = Instant::now();
+    let (landing, read_ms) = landing_of(&held).await;
+    assert_eq!(landing, Landing::NotRead);
+    assert_eq!(read_ms, None);
+    assert!(started.elapsed() >= LANDING_CAP - Duration::from_millis(10));
+    assert_eq!(fake.app_paste().await, "dictation", "the take is lost");
+}
+
+/// Shuush copying the take (or anyone copying) right after the app's read
+/// does not turn a landed paste into an unknown one.
+#[tokio::test]
+async fn a_paste_read_then_copied_over_has_landed() {
+    let (clipboard, fake) = start(1);
+    let source = clipboard
+        .copy(b"dictation".to_vec(), "text/plain;charset=utf-8")
+        .await
+        .unwrap();
+    let held = held(clipboard, &source);
+    before_key_expecting(&held, None).await;
+    assert_eq!(fake.app_paste().await, "dictation");
+    fake.app_copy("dictation");
+    settle_quietly().await;
+    assert!(source.cancelled());
+    assert_eq!(landing_of(&held).await.0, Landing::Read);
+}
+
+/// A copy before any read: what the app got is not known.
+#[tokio::test]
+async fn a_paste_copied_over_before_a_read_is_replaced() {
+    let (clipboard, fake) = start(0);
+    let source = clipboard
+        .copy(b"dictation".to_vec(), "text/plain;charset=utf-8")
+        .await
+        .unwrap();
+    let held = held(clipboard, &source);
+    before_key_expecting(&held, None).await;
+    fake.app_copy("newer");
+    let started = Instant::now();
+    assert_eq!(landing_of(&held).await.0, Landing::Replaced);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "waited out the cap"
+    );
 }

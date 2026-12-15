@@ -1,5 +1,7 @@
 //! The clipboard held in-process, through Wayland data control
-//! (`ext-data-control-v1`), for paste mode with `restore_clipboard = true`.
+//! (`ext-data-control-v1`), for every paste: the read after the paste key
+//! says the text went in (`Landing`), and `restore_clipboard = true` waits
+//! for it before putting the old clipboard back.
 //!
 //! `wl-copy` cannot say when the focused app has read a paste: clipboard
 //! managers (cliphist, wl-clip-persist) read every new selection the moment
@@ -105,6 +107,7 @@ pub(crate) struct Source {
     offers: Offers,
     reads: Mutex<Reads>,
     changed: watch::Sender<u64>,
+    created: Instant,
 }
 
 impl Source {
@@ -113,7 +116,55 @@ impl Source {
             offers,
             reads: Mutex::new(Reads::default()),
             changed: watch::Sender::new(0),
+            created: Instant::now(),
         })
+    }
+
+    /// Reads that started before the paste key (all of them before it).
+    pub(crate) fn reads_before_key(&self) -> usize {
+        let reads = self.reads();
+        match reads.keystroke {
+            Some(key) => reads.marks.iter().filter(|m| m.started < key).count(),
+            None => reads.marks.len(),
+        }
+    }
+
+    /// How long after the paste key the app's read started, once it has.
+    pub(crate) fn read_after_key(&self) -> Option<Duration> {
+        let reads = self.reads();
+        let key = reads.keystroke?;
+        reads
+            .marks
+            .iter()
+            .filter(|m| m.started >= key)
+            .map(|m| m.started.duration_since(key))
+            .min()
+    }
+
+    /// Before the paste key: give the clipboard managers' reads of this new
+    /// selection time to start, so a read after the key is the app's alone.
+    /// `expected` managers seen on earlier pastes end the wait as soon as
+    /// they have read; with none known, it ends after `quiet` without a new
+    /// read. Never longer than `cap` after the copy.
+    pub(crate) async fn await_managers(
+        &self,
+        expected: Option<usize>,
+        quiet: Duration,
+        cap: Duration,
+    ) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let step = {
+                let reads = self.reads();
+                managers_step(&reads, self.created, Instant::now(), expected, quiet, cap)
+            };
+            match step {
+                None => return,
+                Some(at) => {
+                    let _ = tokio::time::timeout_at(at.into(), changed.changed()).await;
+                }
+            }
+        }
     }
 
     fn bump(&self) {
@@ -349,6 +400,61 @@ fn decide(reads: &Reads, now: Instant, rule: &SettleRule) -> Step {
         return Step::Done(Settled::NoRead);
     }
     Step::WaitUntil(cap_at)
+}
+
+/// Whether the managers' wait before the paste key is over (`None`), or
+/// until when it may still last.
+fn managers_step(
+    reads: &Reads,
+    created: Instant,
+    now: Instant,
+    expected: Option<usize>,
+    quiet: Duration,
+    cap: Duration,
+) -> Option<Instant> {
+    let cap_at = created + cap;
+    if now >= cap_at {
+        return None;
+    }
+    match expected {
+        Some(n) if reads.marks.len() >= n => None,
+        Some(_) => Some(cap_at),
+        None => {
+            let last = reads
+                .marks
+                .iter()
+                .map(|m| m.started)
+                .max()
+                .unwrap_or(created);
+            let quiet_at = last + quiet;
+            (now < quiet_at).then_some(quiet_at.min(cap_at))
+        }
+    }
+}
+
+/// The longest the paste key waits for the clipboard managers' reads.
+pub(crate) const MANAGERS_CAP: Duration = Duration::from_millis(40);
+/// With no managers known yet, this long without a new read ends the wait.
+pub(crate) const MANAGERS_QUIET: Duration = Duration::from_millis(12);
+/// How long after the paste key a paste may still be read: an app busy
+/// redrawing (an Electron composer streaming an answer) can take a second.
+pub(crate) const LANDING_CAP: Duration = Duration::from_millis(1500);
+/// A read this soon after the last belongs to the same paste.
+pub(crate) const LANDING_GRACE: Duration = Duration::from_millis(15);
+
+/// Managers seen reading a paste's selection before its key, on the last
+/// paste whose app read it; `usize::MAX` before the first.
+static PASTE_MANAGERS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub(crate) fn paste_managers() -> Option<usize> {
+    match PASTE_MANAGERS.load(Ordering::Relaxed) {
+        usize::MAX => None,
+        n => Some(n),
+    }
+}
+
+pub(crate) fn learn_paste_managers(n: usize) {
+    PASTE_MANAGERS.store(n, Ordering::Relaxed);
 }
 
 /// Clipboard managers seen reading a fresh selection, `usize::MAX` before

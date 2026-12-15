@@ -568,6 +568,7 @@ pub(super) async fn run_chain(
                     driver: output.name().to_string(),
                     fell_back: position > 0,
                     text: text.to_string(),
+                    landing: output.landing(),
                 });
                 break;
             }

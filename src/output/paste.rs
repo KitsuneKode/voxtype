@@ -1,7 +1,10 @@
 //! Paste-based text output
 //!
-//! Uses wl-copy to copy text to clipboard, then simulates a paste keystroke.
-//! This works around non-US keyboard layout issues by avoiding direct typing.
+//! Puts the text on the clipboard, then simulates a paste keystroke. This
+//! works around non-US keyboard layout issues by avoiding direct typing.
+//! On Wayland the daemon serves the clipboard itself (data control) and so
+//! sees whether the app read the paste after the key; elsewhere wl-copy (or
+//! xclip) holds it and nothing can tell.
 //!
 //! Requires:
 //! - wl-copy installed (for clipboard access)
@@ -13,7 +16,7 @@
 use super::clipboard_restore::{self, Snapshot, Wait};
 use super::hyprland::HyprlandDispatch;
 use super::session::{detect, DisplaySession};
-use super::TextOutput;
+use super::{Landing, TextOutput};
 use crate::config::OutputDriver;
 use crate::error::OutputError;
 use crate::output::find_ydotool_socket;
@@ -345,6 +348,8 @@ pub struct PasteOutput {
     driver_order: Vec<OutputDriver>,
     /// The `hyprland` driver: Hyprland's own dispatcher via hyprctl.
     hyprland: HyprlandDispatch,
+    /// What the last paste saw of the app reading it.
+    landing: std::sync::Mutex<Landing>,
 }
 
 impl PasteOutput {
@@ -377,6 +382,7 @@ impl PasteOutput {
             restore_clipboard_delay_ms,
             driver_order,
             hyprland: HyprlandDispatch::default(),
+            landing: std::sync::Mutex::new(Landing::Unchecked),
         }
     }
 
@@ -702,12 +708,12 @@ impl PasteOutput {
 }
 
 #[cfg(all(target_os = "linux", feature = "preedit"))]
-type Held = (
+pub(super) type Held = (
     &'static super::data_control::Clipboard,
     std::sync::Arc<super::data_control::Source>,
 );
 #[cfg(not(all(target_os = "linux", feature = "preedit")))]
-type Held = std::convert::Infallible;
+pub(super) type Held = std::convert::Infallible;
 
 /// Put `text` on the clipboard from the daemon itself (Wayland data
 /// control). `None` where that is not available; the caller uses `wl-copy`.
@@ -738,6 +744,73 @@ async fn hold_in_process(text: &str) -> Option<Held> {
         None
     }
 }
+
+/// Before the paste key: let the clipboard managers read the new selection
+/// first, so the only read after the key is the app's.
+async fn before_key(held: &Option<Held>) {
+    #[cfg(all(target_os = "linux", feature = "preedit"))]
+    before_key_expecting(held, super::data_control::paste_managers()).await;
+    #[cfg(not(all(target_os = "linux", feature = "preedit")))]
+    let _ = held;
+}
+
+/// [`before_key`] with `managers` known to read each new selection.
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+pub(super) async fn before_key_expecting(held: &Option<Held>, managers: Option<usize>) {
+    if let Some((_, source)) = held {
+        use super::data_control as dc;
+        source
+            .await_managers(managers, dc::MANAGERS_QUIET, dc::MANAGERS_CAP)
+            .await;
+        source.mark_keystroke();
+    }
+}
+
+/// After the paste key: whether the app read the paste. Only the daemon's
+/// own selection shows its reads; `wl-copy`'s cannot be seen.
+pub(super) async fn landing_of(held: &Option<Held>) -> (Landing, Option<u64>) {
+    #[cfg(all(target_os = "linux", feature = "preedit"))]
+    if let Some((_, source)) = held {
+        use super::data_control::{self as dc, SettleRule, Settled};
+        let rule = |cap| SettleRule {
+            watchers: None,
+            floor: std::time::Duration::ZERO,
+            grace: dc::LANDING_GRACE,
+            cap,
+        };
+        let landing = match source.settle(rule(dc::LANDING_CAP)).await {
+            Settled::Read => Landing::Read,
+            Settled::NewerCopy if source.read_after_key().is_some() => Landing::Read,
+            Settled::NewerCopy => Landing::Replaced,
+            Settled::NoRead => Landing::NotRead,
+        };
+        match landing {
+            Landing::Read => dc::learn_paste_managers(source.reads_before_key()),
+            Landing::NotRead => {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    if source.settle(rule(LATE_READ_WATCH)).await == Settled::Read {
+                        tracing::info!(
+                            read_after_key_ms = source
+                                .read_after_key()
+                                .map_or(0, |d| d.as_millis() as u64),
+                            "Paste: read after the wait (a slow app, or the owner pasting it by hand); it was reported as left on the clipboard"
+                        );
+                    }
+                });
+            }
+            _ => {}
+        }
+        let read_ms = source.read_after_key().map(|d| d.as_millis() as u64);
+        return (landing, read_ms);
+    }
+    let _ = held;
+    (Landing::Unchecked, None)
+}
+
+/// How long a paste nothing read is still watched for a late read (logged).
+#[cfg(all(target_os = "linux", feature = "preedit"))]
+const LATE_READ_WATCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The shortest wait after the paste keystroke before the clipboard is
 /// restored: the focused app reads the clipboard when it handles the
@@ -784,15 +857,14 @@ impl TextOutput for PasteOutput {
             text.to_string()
         };
 
-        // Step 1: Copy to clipboard. With something to restore, the
-        // daemon serves the paste itself where the compositor allows, so
-        // the restore can wait for the app's read instead of a timer.
+        // Step 1: Copy to clipboard. The daemon serves the paste itself
+        // where the compositor allows, so it sees the app read it: a
+        // keystroke tool exiting cleanly says only that the keys were sent,
+        // and a key that reached no field pastes nothing. The restore then
+        // waits for that read instead of a timer.
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = Landing::Unchecked;
         super::take::check_target().await?;
-        let held = if matches!(snapshot, Snapshot::Saved(_)) {
-            hold_in_process(&text_to_paste).await
-        } else {
-            None
-        };
+        let held = hold_in_process(&text_to_paste).await;
         if held.is_none() {
             self.copy_to_clipboard(&text_to_paste).await?;
         }
@@ -808,17 +880,28 @@ impl TextOutput for PasteOutput {
                 terminal_aware.select(super::active_window::focused_window_is_terminal().await)
             }
         };
+        before_key(&held).await;
         super::take::check_target().await?;
-        #[cfg(all(target_os = "linux", feature = "preedit"))]
-        if let Some((_, source)) = &held {
-            source.mark_keystroke();
-        }
         self.simulate_paste_keystroke(keystroke).await?;
 
-        // Send Enter key if configured
-        if self.auto_submit {
+        // The daemon goes idle (and Shuush copies the take) only once the
+        // app has read the paste, or nothing did.
+        let (landing, read_after_key_ms) = landing_of(&held).await;
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = landing;
+
+        // Send Enter key if configured; never after a paste nothing took,
+        // which would send what the field held without the dictation.
+        if self.auto_submit && landing != Landing::NotRead {
             self.send_enter().await?;
         }
+
+        // A paste nothing read stays on the clipboard: it is the only copy
+        // of the text the owner can still paste.
+        let snapshot = if landing == Landing::NotRead {
+            Snapshot::Empty
+        } else {
+            snapshot
+        };
 
         // Put the original back after the delay, without holding the
         // caller: the paste has landed, so the daemon reports success and
@@ -843,11 +926,17 @@ impl TextOutput for PasteOutput {
         }
 
         tracing::info!(
+            landing = landing.as_str(),
+            read_after_key_ms,
             "Text pasted via clipboard + {} ({} chars)",
             keystroke,
             text.len()
         );
         Ok(())
+    }
+
+    fn landing(&self) -> Landing {
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn is_available(&self) -> bool {
